@@ -113,3 +113,26 @@ test('honors a bounded estimator timeout when the stream waits on abort', async 
     timeoutMs: 20,
   }))
 })
+
+test('a non-cooperative stream cannot hang the estimator past its timeout', async () => {
+  const hangingLlm = {
+    stream() {
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => new Promise(() => {}),
+            return: () => Promise.resolve({ done: true }),
+          }
+        },
+      }
+    },
+  }
+  await assert.rejects(() => estimateTask({
+    llm: hangingLlm,
+    modelSelection: { provider: 'demo', model: 'demo-chat' },
+    sessionId: 'session-a',
+    promptText: '任务',
+    historySummary: summarizeHistory([]),
+    timeoutMs: 20,
+  }), /timeout/)
+})

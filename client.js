@@ -173,7 +173,11 @@
       function TurnEstimateDock(props) {
         const sessionId = props.sessionId
         const running = props.useSession((session) => session?.running) ?? false
+        const draft = props.useInput((state) => state.draft)
+        const hasDraft = typeof draft === 'string' && draft.trim() !== ''
         const [snapshot, setSnapshot] = useState(null)
+        const currentStatus = snapshot?.current?.status
+        const needsCompletion = currentStatus !== undefined && currentStatus !== 'done'
 
         useEffect(() => {
           if (!sessionId) return undefined
@@ -189,7 +193,7 @@
             }
           }
           void load()
-          if (running) {
+          if (running || needsCompletion) {
             interval = setInterval(load, 800)
           } else {
             // The final turn/end bookkeeping can land just after the running flag clears.
@@ -200,9 +204,13 @@
             if (interval !== undefined) clearInterval(interval)
             if (finalTimer !== undefined) clearTimeout(finalTimer)
           }
-        }, [sessionId, running])
+        }, [sessionId, running, needsCompletion])
 
         if (!sessionId) return null
+        // While composing the next prompt, the input row shows only its
+        // character count. The last completed estimate returns once the
+        // composer is empty again (or while a task is actually running).
+        if (!running && hasDraft) return null
         const current = snapshot?.current
         if (!current) {
           if (!running) return null
