@@ -299,7 +299,6 @@
         const hasDraft = draftTrimmed.length > 0
         const chars = promptChars(draftTrimmed)
         const autoMinutes = autoMinutesForChars(chars)
-        const band = complexityBand(manualMinutes !== null ? manualMinutes : autoMinutes)
 
         const [manualMinutes, setManualMinutes] = useState(null)
         const [inputText, setInputText] = useState(String(autoMinutes))
@@ -307,6 +306,7 @@
         const [error, setError] = useState('')
 
         const effective = manualMinutes !== null ? manualMinutes : autoMinutes
+        const band = complexityBand(effective)
         const controlsLocked = busy || phase !== 'plain'
         const editingDirty = inputText.trim() !== String(effective)
         const manualRef = useRef(manualMinutes)
