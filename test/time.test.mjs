@@ -2,13 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  TIME_CONSTANTS,
-  autoMinutesForChars,
-  buildContextText,
-  buildEstimate,
-  complexityBand,
+  buildTaskContextText,
   countPromptChars,
-  validManualMinutes,
+  fallbackEstimateSeconds,
+  formatDurationZh,
+  normalizeComplexity,
+  parseEstimateOutput,
 } from '../lib/time.js'
 
 test('counts trimmed prompt characters by Unicode code point', () => {
@@ -18,59 +17,74 @@ test('counts trimmed prompt characters by Unicode code point', () => {
   assert.equal(countPromptChars('😀 a'), 3)
 })
 
-test('maps each started 200-character block to a minute with clamping', () => {
-  assert.equal(TIME_CONSTANTS.charsPerMinute, 200)
-  assert.equal(autoMinutesForChars(0), 1)
-  assert.equal(autoMinutesForChars(1), 1)
-  assert.equal(autoMinutesForChars(200), 1)
-  assert.equal(autoMinutesForChars(201), 2)
-  assert.equal(autoMinutesForChars(1000), 5)
-  assert.equal(autoMinutesForChars(6000), 30)
-  assert.equal(autoMinutesForChars(10000), 30)
-})
-
-test('derives the four rough bands from the effective minutes', () => {
-  assert.equal(complexityBand(1), 'light')
-  assert.equal(complexityBand(2), 'light')
-  assert.equal(complexityBand(3), 'standard')
-  assert.equal(complexityBand(5), 'standard')
-  assert.equal(complexityBand(6), 'complex')
-  assert.equal(complexityBand(15), 'complex')
-  assert.equal(complexityBand(16), 'large')
-})
-
-test('manual values must be integers between 1 and 60', () => {
-  assert.equal(validManualMinutes(1), 1)
-  assert.equal(validManualMinutes(60), 60)
-  assert.equal(validManualMinutes(0), null)
-  assert.equal(validManualMinutes(61), null)
-  assert.equal(validManualMinutes(2.5), null)
-  assert.equal(validManualMinutes(null), null)
-})
-
-test('a manual value overrides the automatic estimate and marks its source', () => {
-  const automatic = buildEstimate('x'.repeat(401))
+test('parses strict JSON, fenced JSON, and JSON surrounded by prose', () => {
   assert.deepEqual(
-    {
-      chars: automatic.chars,
-      autoMinutes: automatic.autoMinutes,
-      manualMinutes: automatic.manualMinutes,
-      minutes: automatic.minutes,
-      band: automatic.band,
-    },
-    { chars: 401, autoMinutes: 3, manualMinutes: null, minutes: 3, band: 'standard' },
+    parseEstimateOutput('{"estimatedSeconds":180,"complexity":"moderate","reason":"需要修改两个文件并跑测试"}'),
+    { estimatedSeconds: 180, complexity: 'moderate', reason: '需要修改两个文件并跑测试' },
   )
+  assert.deepEqual(
+    parseEstimateOutput('```json\n{"estimatedSeconds": 25, "complexity": "simple", "reason": "概念解释"}\n```'),
+    { estimatedSeconds: 25, complexity: 'simple', reason: '概念解释' },
+  )
+  assert.deepEqual(
+    parseEstimateOutput('分析结果如下：{"estimated_seconds": 900, "complexity": "complex", "reason": "多步骤"}' + ' 完毕'),
+    { estimatedSeconds: 900, complexity: 'complex', reason: '多步骤' },
+  )
+  assert.deepEqual(
+    parseEstimateOutput('{"minutes": 2.5, "complexity": "normal", "reason": "顺手改一下"}'),
+    { estimatedSeconds: 150, complexity: 'moderate', reason: '顺手改一下' },
+  )
+})
 
-  const manual = buildEstimate('x'.repeat(401), 12)
-  assert.equal(manual.autoMinutes, 3)
-  assert.equal(manual.manualMinutes, 12)
-  assert.equal(manual.minutes, 12)
-  assert.equal(manual.band, 'complex')
-  assert.match(buildContextText(manual), /用户手动调整/)
-  assert.match(buildContextText(manual), /12 分钟/)
-  assert.match(buildContextText(manual), /档位按用户调整后的生效用时映射/)
-  assert.doesNotMatch(buildContextText(manual), /该档位只按提示词长度估算/)
-  assert.doesNotMatch(buildContextText(automatic), /用户手动调整/)
-  assert.match(buildContextText(automatic), /该档位只按提示词长度估算/)
-  assert.equal(buildContextText(buildEstimate('   ')), '')
+test('rejects malformed or out-of-range estimate output', () => {
+  for (const bad of [
+    '',
+    'not json',
+    '[]',
+    '{"estimatedSeconds": 0, "complexity": "simple"}',
+    '{"estimatedSeconds": 90000, "complexity": "simple"}',
+    '{"estimatedSeconds": 30, "complexity": "unknown"}',
+    '{"complexity": "simple", "reason": "missing seconds"}',
+  ]) {
+    assert.throws(() => parseEstimateOutput(bad))
+  }
+})
+
+test('normalizes model complexity aliases', () => {
+  assert.equal(normalizeComplexity('simple'), 'simple')
+  assert.equal(normalizeComplexity('very hard'), 'very_complex')
+  assert.equal(normalizeComplexity('medium'), 'moderate')
+  assert.equal(normalizeComplexity('something-else'), null)
+})
+
+test('formats durations and creates the task-facing context', () => {
+  assert.equal(formatDurationZh(42), '42 秒')
+  assert.equal(formatDurationZh(180), '3 分钟')
+  assert.equal(formatDurationZh(197), '3 分 17 秒')
+  assert.equal(formatDurationZh(3660), '1 小时 1 分钟')
+
+  const auto = buildTaskContextText({
+    estimatedSeconds: 360,
+    complexity: 'complex',
+    fallback: false,
+  })
+  assert.match(auto, /本轮处理时间预估/)
+  assert.match(auto, /约需 6 分钟/)
+  assert.match(auto, /复杂任务/)
+  assert.match(auto, /不是硬性截止时间/)
+  assert.match(auto, /简单问题直接、简洁地解决/)
+
+  const fallback = buildTaskContextText({
+    estimatedSeconds: 45,
+    complexity: null,
+    fallback: true,
+  })
+  assert.match(fallback, /模型估算暂不可用/)
+  assert.match(fallback, /约 45 秒/)
+  assert.doesNotMatch(fallback, /模型判断/)
+  assert.equal(buildTaskContextText(null), '')
+
+  assert.equal(fallbackEstimateSeconds(0), 30)
+  assert.ok(fallbackEstimateSeconds(100) < fallbackEstimateSeconds(1000))
+  assert.ok(fallbackEstimateSeconds(1_000_000) <= 7200)
 })

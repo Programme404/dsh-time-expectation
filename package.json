@@ -1,8 +1,8 @@
 {
   "name": "dsh-time-expectation",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Per-turn time expectation inferred from prompt length: shown in the composer toolbar, adjustable, and passed to the model as a soft complexity cue.",
+  "description": "Character count while composing; after sending, the model estimates task duration from task complexity, then actual durations calibrate future estimates.",
   "type": "module",
   "exports": {
     ".": "./index.js",

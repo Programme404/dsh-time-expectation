@@ -1,11 +1,11 @@
-import { TIME_CONSTANTS, buildContextText, buildEstimate, validManualMinutes } from './lib/time.js'
-import { createOverrideStore } from './lib/store.js'
-import { humanPromptFromMessages, latestHumanPrompt } from './lib/transcript.js'
+import { buildTaskContextText, countPromptChars, fallbackEstimateSeconds } from './lib/time.js'
+import { estimateTask, ESTIMATE_TIMEOUT_MS } from './lib/estimator.js'
+import { createHistoryStore, defaultHistoryPath } from './lib/history.js'
+import { humanPromptFromMessages, recentConversationContext } from './lib/transcript.js'
 
-export const inject = ['systemPrompt', 'webServer']
+export const inject = ['systemPrompt', 'webServer', 'llm']
 
 const ROUTE_PREFIX = '/api/time-expectation'
-const MAX_BODY_BYTES = 16 * 1024
 const MAX_SESSION_ID_CHARS = 256
 
 function isValidSessionId(value) {
@@ -13,43 +13,6 @@ function isValidSessionId(value) {
     && value.length > 0
     && value.length <= MAX_SESSION_ID_CHARS
     && !/[\u0000-\u001f\u007f]/.test(value)
-}
-
-function currentSession(ctx, sessionId) {
-  try {
-    const agents = ctx.get('agents')
-    const agent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : undefined
-    return agent?.session ?? null
-  } catch {
-    return null
-  }
-}
-
-function statePayload(store, sessionId, session) {
-  const latest = latestHumanPrompt(session)
-  const pending = store.pendingFor(sessionId)
-  let latestInfo = null
-
-  if (latest !== null) {
-    const applied = store.appliedFor(sessionId, latest.key)
-    const estimate = buildEstimate(latest.text, applied)
-    latestInfo = {
-      seq: latest.seq,
-      chars: estimate.chars,
-      autoMinutes: estimate.autoMinutes,
-      manualMinutes: estimate.manualMinutes,
-      minutes: estimate.minutes,
-      band: estimate.band,
-      bandLabel: estimate.bandLabel,
-    }
-  }
-
-  return {
-    ok: true,
-    limits: TIME_CONSTANTS,
-    pending,
-    latest: latestInfo,
-  }
 }
 
 function isLoopbackAddress(address) {
@@ -98,132 +61,67 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload))
 }
 
-function routeError(code, message) {
-  const error = new Error(message)
-  error.code = code
-  return error
-}
-
-async function readJsonBody(req) {
-  const chunks = []
-  let total = 0
-  for await (const chunk of req) {
-    total += chunk.length
-    if (total > MAX_BODY_BYTES) throw routeError('BODY_TOO_LARGE', `request body exceeds ${MAX_BODY_BYTES} bytes`)
-    chunks.push(chunk)
-  }
-  if (total === 0) throw routeError('BAD_JSON', 'request body is required')
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  } catch {
-    throw routeError('BAD_JSON', 'request body is not valid JSON')
+function publicRecord(record) {
+  if (!record) return null
+  return {
+    status: record.status,
+    turn: record.turn ?? null,
+    chars: record.chars,
+    estimatedSeconds: record.estimatedSeconds ?? null,
+    complexity: record.complexity ?? null,
+    reason: record.reason ?? '',
+    fallback: record.fallback === true,
+    actualMs: record.actualMs ?? null,
+    outcome: record.outcome ?? null,
+    historyRecorded: record.historyRecorded === true,
   }
 }
 
-function createRoutes(ctx, store) {
-  const route = (path, method, handler) => ({
+function statePayload(claims, history, sessionId) {
+  return {
+    ok: true,
+    current: publicRecord(claims.get(sessionId)),
+    history: history.summary(),
+  }
+}
+
+function createRoutes(ctx, claims, history) {
+  return [{
     kind: 'exact',
-    path: `${ROUTE_PREFIX}/${path}`,
+    path: `${ROUTE_PREFIX}/state`,
     handler: async (req, res) => {
       if (!isLoopbackRequest(req)) {
         sendJson(res, 403, { ok: false, error: 'forbidden', message: 'only loopback same-origin requests are accepted' })
         return
       }
-      if (req.method !== method) {
-        sendJson(res, 405, { ok: false, error: 'method-not-allowed', message: `use ${method}` })
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'method-not-allowed', message: 'use GET' })
         return
       }
       try {
-        await handler(req, res)
+        const sessionId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sessionId') ?? ''
+        if (!isValidSessionId(sessionId)) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_SESSION', message: 'invalid sessionId' })
+          return
+        }
+        sendJson(res, 200, statePayload(claims, history, sessionId))
       } catch (error) {
-        const code = typeof error?.code === 'string' ? error.code : 'INTERNAL'
-        const status = code === 'BODY_TOO_LARGE'
-          ? 413
-          : code === 'BAD_JSON' || code === 'INVALID_SESSION' || code === 'INVALID_MINUTES'
-            ? 400
-            : 500
-        ctx.logger?.warn?.(`time-expectation route failed: ${error?.stack ?? error}`)
-        sendJson(res, status, { ok: false, error: code, message: String(error?.message ?? error) })
+        ctx.logger?.warn?.(`time-expectation state route failed: ${error?.stack ?? error}`)
+        sendJson(res, 500, { ok: false, error: 'INTERNAL', message: String(error?.message ?? error) })
       }
     },
-  })
-
-  const sessionIdFromQuery = (req) => {
-    const sessionId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sessionId') ?? ''
-    if (!isValidSessionId(sessionId)) throw routeError('INVALID_SESSION', 'invalid sessionId')
-    return sessionId
-  }
-
-  return [
-    route('state', 'GET', async (req, res) => {
-      const sessionId = sessionIdFromQuery(req)
-      sendJson(res, 200, statePayload(store, sessionId, currentSession(ctx, sessionId)))
-    }),
-
-    route('override', 'POST', async (req, res) => {
-      const body = await readJsonBody(req)
-      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-        throw routeError('BAD_JSON', 'request body must be a JSON object')
-      }
-      const sessionId = body.sessionId
-      if (!isValidSessionId(sessionId)) throw routeError('INVALID_SESSION', 'invalid sessionId')
-      if (!Object.prototype.hasOwnProperty.call(body, 'minutes')) {
-        throw routeError('INVALID_MINUTES', 'minutes is required (integer 1–60, or null)')
-      }
-      const minutes = body.minutes === null ? null : validManualMinutes(body.minutes)
-      if (body.minutes !== null && minutes === null) {
-        throw routeError('INVALID_MINUTES', 'minutes must be an integer from 1 to 60, or null')
-      }
-
-      const session = currentSession(ctx, sessionId)
-      if (minutes === null) {
-        store.clearPending(sessionId)
-      } else {
-        const latest = latestHumanPrompt(session)
-        store.setPending(sessionId, minutes, latest?.key ?? null)
-      }
-      sendJson(res, 200, statePayload(store, sessionId, session))
-    }),
-  ]
+  }]
 }
 
-export function apply(ctx) {
-  const store = createOverrideStore()
+export function apply(ctx, config = {}) {
+  const historyFile = typeof config.historyFile === 'string' && config.historyFile !== ''
+    ? config.historyFile
+    : defaultHistoryPath()
+  const estimateTimeoutMs = Number.isFinite(config.estimateTimeoutMs) && config.estimateTimeoutMs > 0
+    ? config.estimateTimeoutMs
+    : ESTIMATE_TIMEOUT_MS
+  const history = createHistoryStore(historyFile)
   const claims = new Map()
-  const contextTextFor = (session) => {
-    if (!session || typeof session.id !== 'string') return ''
-    const claimed = claims.get(session.id)
-    if (claimed !== undefined) {
-      const manual = claimed.key === null ? null : store.appliedFor(session.id, claimed.key)
-      return buildContextText(buildEstimate(claimed.text, manual))
-    }
-    // Mid-turn plugin load/remount: the prompt is already committed, so it is
-    // safe to use the latest direct human message as the fallback.
-    const latest = latestHumanPrompt(session)
-    if (latest === null) return ''
-    return buildContextText(buildEstimate(latest.text, store.appliedFor(session.id, latest.key)))
-  }
-
-  // Claimed messages have not reached the Session log when the first prompt
-  // assembly runs. Capture the authoritative decision here; step() refreshes
-  // runtime-context providers again after this waterfall and commits that
-  // refreshed snapshot before the first model request.
-  ctx.effect(
-    () => ctx.on('agent/pre-step', async (payload, next) => {
-      const decision = await next()
-      if (decision.kind !== 'enter' || payload.signal?.aborted) return decision
-      const human = humanPromptFromMessages(decision.messages)
-      if (human !== null) {
-        const sessionId = payload.agent?.id ?? payload.agent?.session?.id
-        if (typeof sessionId === 'string') {
-          if (human.key !== null) store.resolveFor(sessionId, human.key)
-          claims.set(sessionId, human)
-        }
-      }
-      return decision
-    }),
-    'time-expectation: pre-step prompt capture',
-  )
 
   ctx.effect(
     () => ctx.systemPrompt.context({
@@ -233,14 +131,121 @@ export function apply(ctx) {
       interpolate: false,
       text: (context) => {
         const session = context?.session ?? context?.agent?.session
-        return contextTextFor(session)
+        if (!session) return ''
+        return buildTaskContextText(claims.get(session.id))
       },
     }),
-    'time-expectation: runtime context',
+    'time-expectation: task context',
+  )
+
+  ctx.effect(
+    () => ctx.on('agent/pre-step', async (payload, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter' || payload.signal?.aborted) return decision
+      if (payload.step !== 1) return decision
+      if (payload.agent?.session?.header?.origin === 'subagent') return decision
+      const human = humanPromptFromMessages(decision.messages)
+      if (human === null) return decision
+      const sessionId = payload.agent?.id ?? payload.agent?.session?.id
+      if (typeof sessionId !== 'string') return decision
+
+      const existing = claims.get(sessionId)
+      if (existing !== undefined && existing.key === human.key) return decision
+
+      const record = {
+        key: human.key,
+        turn: payload.turn,
+        chars: countPromptChars(human.text),
+        status: 'estimating',
+        estimatedSeconds: null,
+        complexity: null,
+        reason: '',
+        fallback: false,
+        estimatorError: null,
+        createdAt: Date.now(),
+        startedAt: null,
+        actualMs: null,
+        outcome: null,
+        historyRecorded: false,
+      }
+      claims.set(sessionId, record)
+
+      let recentContext = ''
+      try {
+        recentContext = recentConversationContext(payload.agent?.session, human.key)
+      } catch {
+        recentContext = ''
+      }
+      const historySummary = history.summary()
+      try {
+        const estimate = await estimateTask({
+          llm: ctx.llm,
+          modelSelection: payload.modelSelection,
+          sessionId,
+          promptText: human.text,
+          recentContext,
+          historySummary,
+          signal: payload.signal,
+          timeoutMs: estimateTimeoutMs,
+        })
+        record.estimatedSeconds = estimate.estimatedSeconds
+        record.complexity = estimate.complexity
+        record.reason = estimate.reason
+      } catch (error) {
+        if (payload.signal?.aborted) {
+          record.estimatorError = String(error?.message ?? error)
+          return decision
+        }
+        record.estimatedSeconds = fallbackEstimateSeconds(record.chars)
+        record.fallback = true
+        record.estimatorError = String(error?.message ?? error)
+        ctx.logger?.warn?.(`time-expectation: estimator failed, using rough fallback: ${record.estimatorError}`)
+      }
+
+      record.startedAt = Date.now()
+      record.status = 'estimated'
+      return decision
+    }),
+    'time-expectation: estimate before first step',
+  )
+
+  ctx.effect(
+    () => ctx.on('session/event', (session, event) => {
+      if (event?.type !== 'turn/end') return
+      const record = claims.get(session?.id)
+      if (!record || record.status === 'done' || record.turn !== event.data?.turn) return
+      const endedAt = Date.now()
+      const startedAt = record.startedAt ?? record.createdAt
+      record.actualMs = Math.max(0, endedAt - startedAt)
+      record.completedAt = endedAt
+      record.outcome = event.data?.reason?.kind ?? 'unknown'
+      record.status = 'done'
+
+      if (record.outcome === 'completed'
+        && record.fallback !== true
+        && Number.isFinite(record.estimatedSeconds)
+        && record.estimatedSeconds > 0
+        && record.complexity !== null) {
+        const result = history.record({
+          at: endedAt,
+          messageId: record.key,
+          complexity: record.complexity,
+          estimatedSeconds: record.estimatedSeconds,
+          actualMs: record.actualMs,
+          chars: record.chars,
+          outcome: record.outcome,
+        })
+        record.historyRecorded = result?.recorded === true
+        if (result?.persisted === false) {
+          ctx.logger?.warn?.('time-expectation: could not persist history (kept in memory)')
+        }
+      }
+    }),
+    'time-expectation: record completed task duration',
   )
 
   ctx.effect(() => {
-    const disposers = createRoutes(ctx, store).map((definition) => ctx.webServer.register(definition))
+    const disposers = createRoutes(ctx, claims, history).map((definition) => ctx.webServer.register(definition))
     return () => {
       for (const dispose of disposers.splice(0)) dispose()
     }

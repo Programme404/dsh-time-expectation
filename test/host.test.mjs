@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 
@@ -17,20 +20,36 @@ function humanEvent(seq, text) {
   }
 }
 
-function mountHostTest(sessionId = 'session-test') {
-  const session = { id: sessionId, snapshotEvents: () => events }
+function jsonStream(text) {
+  return (async function* () {
+    yield { type: 'text-delta', index: 0, text }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+}
+
+function mountHostTest(t, options = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-time-expectation-host-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const historyFile = path.join(dir, 'history.json')
+  const sessionId = 'session-test'
   let events = []
+  const session = { id: sessionId, snapshotEvents: () => events }
   let contextDefinition
-  let preStepListener
   const routes = new Map()
+  const listeners = new Map()
+  const calls = []
+  const responses = options.responses ?? ['{"estimatedSeconds":180,"complexity":"moderate","reason":"需要修改代码并验证"}']
+  let responseIndex = 0
+  const llm = options.llm ?? {
+    stream(request) {
+      calls.push(request)
+      const response = responses[Math.min(responseIndex, responses.length - 1)]
+      responseIndex += 1
+      return typeof response === 'function' ? response(request) : jsonStream(response)
+    },
+  }
   const ctx = {
-    effect(setup) {
-      return setup()
-    },
-    on(name, listener) {
-      if (name === 'agent/pre-step') preStepListener = listener
-      return () => {}
-    },
+    effect(setup) { return setup() },
     systemPrompt: {
       context(definition) {
         contextDefinition = definition
@@ -43,35 +62,60 @@ function mountHostTest(sessionId = 'session-test') {
         return () => {}
       },
     },
-    get(name) {
-      if (name === 'agents') return new Map([[sessionId, { session }]])
-      return undefined
+    llm,
+    on(name, listener) {
+      if (!listeners.has(name)) listeners.set(name, [])
+      listeners.get(name).push(listener)
+      return () => {}
     },
     logger: { warn() {} },
   }
+  apply(ctx, { historyFile, estimateTimeoutMs: 2000 })
 
-  apply(ctx)
+  const before = () => events.length
+  const state = async () => {
+    const response = await callRoute(routes.get('/api/time-expectation/state'), {
+      url: `/api/time-expectation/state?sessionId=${sessionId}`,
+    })
+    assert.equal(response.status, 200)
+    return response.body
+  }
+
   return {
+    ctx,
+    calls,
     routes,
+    historyFile,
+    state,
     contextText: () => contextDefinition.text({ session }),
-    preStep: async (messages) => {
-      const payload = { agent: { id: sessionId, session }, messages, signal: new AbortController().signal }
-      return preStepListener(payload, async () => ({ kind: 'enter', messages }))
-    },
     setEvents: (next) => { events = next },
     pushEvent: (event) => { events = [...events, event] },
+    before,
+    preStep: async (messages, turn = 1, signal = new AbortController().signal, step = 1) => {
+      const payload = { agent: { id: sessionId, session }, messages, turn, step, signal, modelSelection: { provider: 'demo', model: 'demo-chat' } }
+      const list = listeners.get('agent/pre-step') ?? []
+      let next = async () => ({ kind: 'enter', messages })
+      for (let index = list.length - 1; index >= 0; index -= 1) {
+        const downstream = next
+        next = () => list[index](payload, downstream)
+      }
+      return next()
+    },
+    endTurn: (turn = 1, kind = 'completed') => {
+      const event = { type: 'turn/end', seq: 999, time: Date.now(), data: { turn, reason: { kind } } }
+      for (const listener of listeners.get('session/event') ?? []) listener(session, event)
+    },
   }
 }
 
-async function callRoute(route, { method = 'GET', url, body, remoteAddress = '127.0.0.1', host = '127.0.0.1:58633', origin } = {}) {
+async function callRoute(route, { method = 'GET', url, remoteAddress = '127.0.0.1', host = '127.0.0.1:58633', origin } = {}) {
   const headers = { host }
   if (origin !== undefined) headers.origin = origin
-  const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
+  const req = Readable.from([])
   req.method = method
   req.url = url
   req.headers = headers
   req.socket = { remoteAddress }
-
   let ended = false
   let status
   let raw = ''
@@ -84,133 +128,124 @@ async function callRoute(route, { method = 'GET', url, body, remoteAddress = '12
   return { status, body: JSON.parse(raw) }
 }
 
-test('registers the dynamic context and both routes', () => {
-  assert.deepEqual(inject, ['systemPrompt', 'webServer'])
-  const host = mountHostTest()
-  assert.deepEqual([...host.routes.keys()].sort(), [
-    '/api/time-expectation/override',
-    '/api/time-expectation/state',
-  ])
-  assert.equal(host.contextText(), '')
-})
-
-test('state returns the latest automatic estimate and rejects bad requests', async () => {
-  const host = mountHostTest()
-  host.setEvents([humanEvent(10, 'x'.repeat(401))])
-  const state = host.routes.get('/api/time-expectation/state')
-
-  let response = await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test' })
-  assert.equal(response.status, 200)
-  assert.equal(response.body.latest.seq, 10)
-  assert.equal(response.body.latest.chars, 401)
-  assert.equal(response.body.latest.autoMinutes, 3)
-  assert.equal(response.body.pending, null)
-  assert.equal(host.contextText().includes('自动估算'), true)
-
-  response = await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', remoteAddress: '192.168.1.4' })
-  assert.equal(response.status, 403)
-
-  response = await callRoute(state, {
-    url: '/api/time-expectation/state?sessionId=session-test',
-    origin: 'https://evil.example',
-  })
-  assert.equal(response.status, 403)
-
-  response = await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', method: 'POST' })
-  assert.equal(response.status, 405)
-
-  response = await callRoute(state, { url: '/api/time-expectation/state?sessionId=' })
-  assert.equal(response.status, 400)
-})
-
-test('manual override is applied to exactly one new human turn', async () => {
-  const host = mountHostTest()
-  host.setEvents([humanEvent(10, 'x'.repeat(401))])
-  const override = host.routes.get('/api/time-expectation/override')
-
-  let response = await callRoute(override, {
-    method: 'POST',
-    url: '/api/time-expectation/override',
-    body: { sessionId: 'session-test', minutes: 9 },
-  })
-  assert.equal(response.status, 200)
-  assert.deepEqual(response.body.pending, { minutes: 9, afterId: 'm-10' })
-
-  // Still the existing turn: the pending value applies to the next human message.
-  assert.equal(host.contextText().includes('自动估算'), true)
-  assert.equal(host.contextText().includes('约 3 分钟'), true)
-
-  // The next prompt is still claimed, not committed to the Session log when
-  // the first assembly runs. The pre-step capture must feed the provider.
-  const nextEvent = humanEvent(19, 'y'.repeat(801))
-  await host.preStep([nextEvent.data])
-  host.pushEvent(nextEvent)
-  const manualText = host.contextText()
-  assert.match(manualText, /用户手动调整/)
-  assert.match(manualText, /约 9 分钟/)
-  assert.match(manualText, /自动估算为 5 分钟/)
-  assert.match(manualText, /约 801 个字符/)
-  // Repeated assembly within the same turn returns the same binding.
-  assert.equal(host.contextText(), manualText)
-
-  const followingEvent = humanEvent(20, '短问题')
-  await host.preStep([followingEvent.data])
-  host.pushEvent(followingEvent)
-  const nextText = host.contextText()
-  assert.match(nextText, /自动估算/)
-  assert.match(nextText, /约 1 分钟/)
-  assert.doesNotMatch(nextText, /用户手动调整/)
-})
-
-test('the first claimed prompt gets its estimate before it enters the Session log', async () => {
-  const host = mountHostTest()
-  const override = host.routes.get('/api/time-expectation/override')
-  await callRoute(override, {
-    method: 'POST',
-    url: '/api/time-expectation/override',
-    body: { sessionId: 'session-test', minutes: 4 },
-  })
-
-  // A fresh session has no committed user/message yet.
-  assert.equal(host.contextText(), '')
-  const first = humanEvent(1, 'x'.repeat(201))
-  await host.preStep([first.data])
-  const text = host.contextText()
-  assert.match(text, /用户手动调整/)
-  assert.match(text, /约 4 分钟/)
-  assert.match(text, /自动估算为 2 分钟/)
-  assert.match(text, /约 201 个字符/)
-})
-
-test('override rejects invalid values and null clears pending state', async () => {
-  const host = mountHostTest()
-  host.setEvents([humanEvent(10, 'x'.repeat(401))])
-  const override = host.routes.get('/api/time-expectation/override')
-
-  for (const minutes of [0, 61, 2.5, '5', 'bad']) {
-    const bad = await callRoute(override, {
-      method: 'POST',
-      url: '/api/time-expectation/override',
-      body: { sessionId: 'session-test', minutes },
-    })
-    assert.equal(bad.status, 400)
-    assert.equal(bad.body.error, 'INVALID_MINUTES')
+test('waits for the model estimate before the first step and injects its complexity-based result', async (t) => {
+  let releaseEstimate
+  const llm = {
+    stream() {
+      return (async function* () {
+        await new Promise((resolve) => { releaseEstimate = resolve })
+        yield { type: 'text-delta', index: 0, text: '{"estimatedSeconds":420,"complexity":"complex","reason":"跨文件修改并做验证"}' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
   }
+  const host = mountHostTest(t, { llm })
+  const first = humanEvent(101, '请把这个模块重构成新接口并补齐测试')
+  const pending = host.preStep([first.data])
+  await new Promise((resolve) => setTimeout(resolve, 10))
 
-  let response = await callRoute(override, {
-    method: 'POST',
-    url: '/api/time-expectation/override',
-    body: { sessionId: 'session-test', minutes: 12 },
-  })
-  assert.equal(response.status, 200)
-  assert.equal(response.body.pending.minutes, 12)
+  let state = await host.state()
+  assert.equal(state.current.status, 'estimating')
+  assert.equal(state.current.estimatedSeconds, null)
+  assert.equal(host.contextText(), '')
 
-  response = await callRoute(override, {
-    method: 'POST',
-    url: '/api/time-expectation/override',
-    body: { sessionId: 'session-test', minutes: null },
+  releaseEstimate()
+  const decision = await pending
+  assert.equal(decision.kind, 'enter')
+  // The message still is not in the Session log, proving the estimate used the claimed batch.
+  assert.equal(host.before(), 0)
+
+  state = await host.state()
+  assert.equal(state.current.status, 'estimated')
+  assert.equal(state.current.estimatedSeconds, 420)
+  assert.equal(state.current.complexity, 'complex')
+  assert.equal(state.current.fallback, false)
+  const context = host.contextText()
+  assert.match(context, /本轮处理时间预估/)
+  assert.match(context, /约需 7 分钟/)
+  assert.match(context, /复杂任务/)
+  assert.match(context, /不是硬性截止时间/)
+})
+
+test('records actual execution time and feeds completed results into the next estimate', async (t) => {
+  const host = mountHostTest(t, {
+    responses: [
+      '{"estimatedSeconds":20,"complexity":"simple","reason":"简单解释"}',
+      '{"estimatedSeconds":15,"complexity":"simple","reason":"同一类问题"}',
+    ],
   })
-  assert.equal(response.status, 200)
-  assert.equal(response.body.pending, null)
-  assert.match(host.contextText(), /自动估算/)
+  const first = humanEvent(1, '解释一下这个术语')
+  await host.preStep([first.data], 1)
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  host.endTurn(1, 'completed')
+
+  let state = await host.state()
+  assert.equal(state.current.status, 'done')
+  assert.equal(state.current.outcome, 'completed')
+  assert.ok(state.current.actualMs >= 10)
+  assert.equal(state.current.historyRecorded, true)
+  assert.equal(state.history.samples, 1)
+  assert.equal(state.history.byComplexity.simple.count, 1)
+  assert.equal(fs.existsSync(host.historyFile), true)
+
+  const saved = JSON.parse(fs.readFileSync(host.historyFile, 'utf8'))
+  assert.equal(saved.records.length, 1)
+  assert.equal(saved.records[0].complexity, 'simple')
+  assert.equal(saved.records[0].estimatedSeconds, 20)
+
+  const second = humanEvent(2, '还是这个术语，换个说法解释')
+  await host.preStep([second.data], 2)
+  assert.equal(host.calls.length, 2)
+  assert.match(host.calls[1].system, /"samples":1/)
+  assert.match(host.calls[1].system, /"medianRatio":/)
+  assert.match(host.calls[1].messages[0].content[0].text, /换个说法解释/)
+  assert.match(host.contextText(), /约需 15 秒/)
+  assert.equal((await host.state()).current.status, 'estimated')
+})
+
+test('falls back safely when model estimation fails and never blocks the task', async (t) => {
+  const host = mountHostTest(t, { responses: ['not a JSON estimate'] })
+  const first = humanEvent(1, '帮我检查这段很长的说明')
+  const decision = await host.preStep([first.data], 1)
+  assert.equal(decision.kind, 'enter')
+  const state = await host.state()
+  assert.equal(state.current.status, 'estimated')
+  assert.equal(state.current.fallback, true)
+  assert.ok(state.current.estimatedSeconds >= 30)
+  assert.match(host.contextText(), /模型估算暂不可用/)
+
+  host.endTurn(1, 'completed')
+  const after = await host.state()
+  assert.equal(after.current.status, 'done')
+  assert.equal(after.current.historyRecorded, false)
+  assert.equal(after.history.samples, 0)
+})
+
+test('does not add aborted tasks to the duration history', async (t) => {
+  const host = mountHostTest(t)
+  await host.preStep([humanEvent(1, '一个任务').data], 1)
+  host.endTurn(1, 'aborted')
+  const state = await host.state()
+  assert.equal(state.current.status, 'done')
+  assert.equal(state.current.outcome, 'aborted')
+  assert.equal(state.current.historyRecorded, false)
+  assert.equal(state.history.samples, 0)
+})
+
+test('does not invoke the estimator on later steps of an already estimated turn', async (t) => {
+  const host = mountHostTest(t)
+  await host.preStep([humanEvent(1, '后续 step 不应重复估算').data], 1, new AbortController().signal, 2)
+  assert.equal(host.calls.length, 0)
+  assert.equal((await host.state()).current, null)
+})
+
+test('exposes only loopback GET state and validates the session id', async (t) => {
+  assert.deepEqual(inject, ['systemPrompt', 'webServer', 'llm'])
+  const host = mountHostTest(t)
+  const state = host.routes.get('/api/time-expectation/state')
+  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test' })).status, 200)
+  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', remoteAddress: '192.168.1.4' })).status, 403)
+  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', origin: 'https://evil.example' })).status, 403)
+  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', method: 'POST' })).status, 405)
+  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=' })).status, 400)
 })
