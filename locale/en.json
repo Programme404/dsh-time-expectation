@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Time expectation",
-    "description": "Estimates the expected time for each turn from the prompt length and shows it below the composer. You can adjust the value from 1 to 60 minutes. The model receives it as a soft complexity cue so simple questions stay simple; it is not a deadline. No extra model calls or network requests are made."
+    "description": "Estimates the expected time for each turn from the prompt length and shows it in the composer toolbar, including the first prompt in a blank session. You can adjust the value from 1 to 60 minutes. The model receives it as a soft complexity cue so simple questions stay simple; it is not a deadline. No extra model calls or external network requests are made."
   }
 }

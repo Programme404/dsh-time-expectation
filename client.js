@@ -1,11 +1,11 @@
 /* dsh-time-expectation — browser half.
  *
- * Surfaces: conversation.composer.dock, id = time-expectation.
+ * Surface:  conversation.input.right (the composer toolbar, shared by the
+ *           blank-session hero and the active composer).
  * Routes:   api/time-expectation/{state,override}
  *
- * A small ambient strip below the composer shows the same prompt-length
- * estimate the Host sends to the model. Manual changes only affect the next
- * user message; the Host consumes them when that message reaches assembly.
+ * A compact ambient strip shows the same prompt-length estimate the Host
+ * sends to the model. Manual changes affect only the next user message.
  */
 ;(function () {
   const loader = typeof window !== 'undefined' ? window.__ModuleLoader__ : undefined
@@ -28,19 +28,20 @@
 
       const ZH = {
         label: '预计用时',
-        minutes: '{n} 分钟',
+        unit: '分钟',
         basedOn: '按 {n} 字估算',
-        manual: '手动',
-        manualHint: '手动值只作用于下一轮用户消息',
+        manual: '手动 · 仅下一轮',
         reset: '恢复自动',
         decrease: '减少预计用时',
         increase: '增加预计用时',
         input: '本轮预计用时（分钟）',
+        applyHint: '按 Enter 应用',
         saving: '保存中…',
         saveError: '未能保存，请重试',
         loadError: '未能读取手动设置',
         invalid: '请输入 1–60 的整数',
         title: '自动估算：约每 200 字 1 分钟（1–30 分钟）。手动调整只影响下一轮对话。',
+        savingBlock: '正在保存时间预期…',
         'band.light': '轻量',
         'band.standard': '常规',
         'band.complex': '复杂',
@@ -49,19 +50,20 @@
 
       const EN = {
         label: 'Estimated time',
-        minutes: '{n} min',
+        unit: 'min',
         basedOn: 'from {n} chars',
-        manual: 'Manual',
-        manualHint: 'Applies only to the next user message',
+        manual: 'Manual · next turn',
         reset: 'Reset to auto',
         decrease: 'Decrease estimated time',
         increase: 'Increase estimated time',
         input: 'Expected time for this turn (minutes)',
+        applyHint: 'Press Enter to apply',
         saving: 'Saving…',
         saveError: 'Couldn’t save. Try again.',
         loadError: 'Couldn’t load the manual setting',
         invalid: 'Enter an integer from 1 to 60',
         title: 'Auto: about 1 minute per 200 characters (1–30). Manual changes apply only to the next turn.',
+        savingBlock: 'Saving time expectation…',
         'band.light': 'Light',
         'band.standard': 'Standard',
         'band.complex': 'Complex',
@@ -69,6 +71,7 @@
       }
 
       let translate
+      let blockAccessor = null
 
       function tt(key, values) {
         let text
@@ -135,15 +138,24 @@
         return `api/time-expectation/state?sessionId=${encodeURIComponent(sessionId)}`
       }
 
+      function raiseSavingBlock(sessionId) {
+        if (blockAccessor === null) return null
+        try {
+          return blockAccessor(sessionId, tt('savingBlock'))
+        } catch {
+          return null
+        }
+      }
+
       const CSS = `
 .dsh-time-expectation {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 8px;
+  gap: 4px 6px;
   width: fit-content;
   max-width: 100%;
-  margin: 2px 0 4px;
+  min-width: 0;
   color: var(--dsw-alias-label-secondary, #5f6b7a);
   font-size: 12px;
   line-height: 20px;
@@ -167,8 +179,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 1px solid var(--dsw-alias-border-l1, #d7dde5);
   border-radius: 50%;
@@ -193,8 +205,8 @@
   outline-offset: 1px;
 }
 .dsh-time-expectation__input {
-  width: 40px;
-  height: 22px;
+  width: 38px;
+  height: 24px;
   padding: 1px 4px;
   border: 1px solid var(--dsw-alias-border-l1, #d7dde5);
   border-radius: 6px;
@@ -211,6 +223,7 @@
   appearance: none;
   margin: 0;
 }
+.dsh-time-expectation__input:disabled { opacity: 0.55; }
 .dsh-time-expectation__manual {
   padding: 0 6px;
   border: 1px solid var(--dsw-alias-border-l1, #d7dde5);
@@ -219,10 +232,18 @@
   color: var(--dsw-alias-label-primary, #243142);
   font-size: 11px;
   line-height: 18px;
+  white-space: nowrap;
+}
+.dsh-time-expectation__details {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 .dsh-time-expectation__band {
   color: var(--dsw-alias-brand-primary, #1d5d9a);
   font-weight: 600;
+  white-space: nowrap;
 }
 .dsh-time-expectation__dot {
   opacity: 0.55;
@@ -237,6 +258,7 @@
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
+  white-space: nowrap;
 }
 .dsh-time-expectation__link:disabled { opacity: 0.45; cursor: default; }
 .dsh-time-expectation__error {
@@ -244,6 +266,10 @@
 }
 .dsh-time-expectation__status {
   opacity: 0.75;
+  white-space: nowrap;
+}
+@container (max-width: 560px) {
+  .dsh-time-expectation__details { display: none; }
 }
 `
 
@@ -264,7 +290,7 @@
         }))
       }
 
-      function TimeExpectationDock(props) {
+      function TimeExpectationControl(props) {
         const sessionId = props.sessionId
         const draft = props.useInput((state) => state.draft)
         const phase = props.useInput((state) => state.phase)
@@ -281,6 +307,8 @@
         const [error, setError] = useState('')
 
         const effective = manualMinutes !== null ? manualMinutes : autoMinutes
+        const controlsLocked = busy || phase !== 'plain'
+        const editingDirty = inputText.trim() !== String(effective)
         const manualRef = useRef(manualMinutes)
         const autoRef = useRef(autoMinutes)
         const inputTextRef = useRef(inputText)
@@ -290,15 +318,27 @@
         const prevHadDraftRef = useRef(hasDraft)
         const prevPhaseRef = useRef(phase)
         const submittedRef = useRef(false)
+        const blockReleaseRef = useRef(null)
         manualRef.current = manualMinutes
         autoRef.current = autoMinutes
         inputTextRef.current = inputText
         sessionIdRef.current = sessionId
 
+        function releaseBlock() {
+          const release = blockReleaseRef.current
+          blockReleaseRef.current = null
+          try {
+            if (typeof release === 'function') release()
+          } catch {
+            /* block release is best-effort on teardown */
+          }
+        }
+
         useEffect(() => {
           aliveRef.current = true
           return () => {
             aliveRef.current = false
+            releaseBlock()
           }
         }, [])
 
@@ -311,6 +351,7 @@
         // Recover an unsent manual override after a page/session remount.
         useEffect(() => {
           let cancelled = false
+          releaseBlock()
           dirtyRef.current = false
           setManualMinutes(null)
           setBusy(false)
@@ -329,8 +370,7 @@
 
         // A submission clears the draft through a non-plain phase. In that
         // case do not erase the Host's one-shot override: assembly still has
-        // to consume it for this turn. Clearing the draft by hand does cancel
-        // the pending override.
+        // to consume it for this turn. Clearing the draft by hand cancels it.
         useEffect(() => {
           const previousPhase = prevPhaseRef.current
           const previousHadDraft = prevHadDraftRef.current
@@ -345,13 +385,7 @@
                 setError('')
               }
             } else if (manualRef.current !== null) {
-              const sid = sessionIdRef.current
-              setManualMinutes(null)
-              setError('')
-              requestJson('api/time-expectation/override', {
-                method: 'POST',
-                body: { sessionId: sid, minutes: null },
-              }).catch(() => {})
+              void setManualValue(null)
             }
           } else if (phase === 'plain' && hasDraft) {
             submittedRef.current = false
@@ -365,6 +399,8 @@
           if (busy) return
           const sid = sessionIdRef.current
           const previous = manualRef.current
+          const release = raiseSavingBlock(sid)
+          blockReleaseRef.current = release
           dirtyRef.current = true
           setBusy(true)
           setError('')
@@ -381,17 +417,28 @@
             setInputText(String(previous ?? autoRef.current))
             setError(tt('saveError'))
           } finally {
+            if (blockReleaseRef.current === release) blockReleaseRef.current = null
+            try {
+              if (typeof release === 'function') release()
+            } catch {
+              /* a cleared or replaced composer block is already safe */
+            }
             if (aliveRef.current && sessionIdRef.current === sid) setBusy(false)
           }
         }
 
         function stepBy(delta) {
+          if (controlsLocked) return
           const next = Math.min(LIMITS.maxManualMinutes, Math.max(LIMITS.minMinutes, effective + delta))
           if (next === effective) return
           void setManualValue(next === autoMinutes ? null : next)
         }
 
         function commitInput() {
+          if (controlsLocked) {
+            setInputText(String(effective))
+            return
+          }
           const raw = inputTextRef.current.trim()
           if (raw === String(effective)) return
           const parsed = Number(raw)
@@ -405,88 +452,89 @@
 
         if (!hasDraft) return null
 
-        const items = [
+        return h('div', {
+          className: 'dsh-time-expectation',
+          role: 'group',
+          'aria-label': tt('label'),
+          'aria-busy': busy || undefined,
+          title: tt('title'),
+        }, [
           h('style', { key: 'style' }, CSS),
-          h('div', {
-            key: 'bar',
-            className: 'dsh-time-expectation',
-            role: 'group',
-            'aria-label': tt('label'),
-            'aria-busy': busy || undefined,
-            title: tt('title'),
-          }, [
-            h('div', { key: 'main', className: 'dsh-time-expectation__main' }, [
-              h(ClockIcon, { key: 'icon' }),
-              h('span', { key: 'label' }, tt('label')),
-              h('button', {
-                key: 'minus',
-                type: 'button',
-                className: 'dsh-time-expectation__button',
-                'aria-label': tt('decrease'),
-                disabled: busy || effective <= LIMITS.minMinutes,
-                onClick: () => stepBy(-1),
-              }, '−'),
-              h('input', {
-                key: 'input',
-                type: 'number',
-                className: 'dsh-time-expectation__input',
-                inputMode: 'numeric',
-                min: LIMITS.minMinutes,
-                max: LIMITS.maxManualMinutes,
-                step: 1,
-                value: inputText,
-                'aria-label': tt('input'),
-                onChange: (event) => {
-                  setInputText(event.target.value)
-                  if (error) setError('')
-                },
-                onBlur: commitInput,
-                onKeyDown: (event) => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault()
-                    event.currentTarget.blur()
-                  }
-                },
-              }),
-              h('button', {
-                key: 'plus',
-                type: 'button',
-                className: 'dsh-time-expectation__button',
-                'aria-label': tt('increase'),
-                disabled: busy || effective >= LIMITS.maxManualMinutes,
-                onClick: () => stepBy(1),
-              }, '+'),
-              h('span', { key: 'unit' }, tt('minutes', { n: effective })),
-              manualMinutes !== null
-                ? h('span', {
-                    key: 'manual',
-                    className: 'dsh-time-expectation__manual',
-                    title: tt('manualHint'),
-                  }, tt('manual'))
-                : null,
-            ]),
+          h('div', { key: 'main', className: 'dsh-time-expectation__main' }, [
+            h(ClockIcon, { key: 'icon' }),
+            h('span', { key: 'label' }, tt('label')),
+            h('button', {
+              key: 'minus',
+              type: 'button',
+              className: 'dsh-time-expectation__button',
+              'aria-label': tt('decrease'),
+              disabled: controlsLocked || effective <= LIMITS.minMinutes,
+              onClick: () => stepBy(-1),
+            }, '−'),
+            h('input', {
+              key: 'input',
+              type: 'number',
+              className: 'dsh-time-expectation__input',
+              inputMode: 'numeric',
+              min: LIMITS.minMinutes,
+              max: LIMITS.maxManualMinutes,
+              step: 1,
+              value: inputText,
+              'aria-label': tt('input'),
+              disabled: controlsLocked,
+              onChange: (event) => {
+                setInputText(event.target.value)
+                if (error) setError('')
+              },
+              onBlur: commitInput,
+              onKeyDown: (event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  event.currentTarget.blur()
+                }
+              },
+            }),
+            h('button', {
+              key: 'plus',
+              type: 'button',
+              className: 'dsh-time-expectation__button',
+              'aria-label': tt('increase'),
+              disabled: controlsLocked || effective >= LIMITS.maxManualMinutes,
+              onClick: () => stepBy(1),
+            }, '+'),
+            h('span', { key: 'unit' }, tt('unit')),
+            manualMinutes !== null
+              ? h('span', {
+                  key: 'manual',
+                  className: 'dsh-time-expectation__manual',
+                }, tt('manual'))
+              : null,
+          ]),
+          h('span', { key: 'details', className: 'dsh-time-expectation__details' }, [
             h('span', { key: 'dot-1', className: 'dsh-time-expectation__dot', 'aria-hidden': true }, '·'),
             h('span', { key: 'band', className: 'dsh-time-expectation__band' }, tt(`band.${band}`)),
             h('span', { key: 'dot-2', className: 'dsh-time-expectation__dot', 'aria-hidden': true }, '·'),
             h('span', { key: 'basis' }, tt('basedOn', { n: chars })),
-            manualMinutes !== null
-              ? h('button', {
-                  key: 'reset',
-                  type: 'button',
-                  className: 'dsh-time-expectation__link',
-                  disabled: busy,
-                  onClick: () => void setManualValue(null),
-                }, tt('reset'))
-              : null,
-            busy
-              ? h('span', { key: 'saving', className: 'dsh-time-expectation__status', role: 'status' }, tt('saving'))
-              : null,
-            error
-              ? h('span', { key: 'error', className: 'dsh-time-expectation__error', role: 'alert' }, error)
-              : null,
           ]),
-        ]
-        return h(React.Fragment, null, items)
+          manualMinutes !== null
+            ? h('button', {
+                key: 'reset',
+                type: 'button',
+                className: 'dsh-time-expectation__link',
+                disabled: controlsLocked,
+                onClick: () => void setManualValue(null),
+              }, tt('reset'))
+            : null,
+          busy
+            ? h('span', { key: 'saving', className: 'dsh-time-expectation__status', role: 'status' }, tt('saving'))
+            : null,
+          editingDirty && !busy
+            ? h('span', { key: 'apply-hint', className: 'dsh-time-expectation__status' }, tt('applyHint'))
+            : null,
+          error
+            ? h('span', { key: 'error', className: 'dsh-time-expectation__error', role: 'alert' }, error)
+            : null,
+        ])
       }
 
       function apply(ctx) {
@@ -516,18 +564,48 @@
           }
         }, 'time-expectation: locale')
 
+        ctx.effect(() => {
+          let conversation
+          try {
+            conversation = typeof ctx.get === 'function' ? ctx.get('conversation') : undefined
+          } catch {
+            conversation = undefined
+          }
+          const blocks = conversation?.blocks
+          if (blocks && typeof blocks.set === 'function' && typeof blocks.storeFor === 'function') {
+            blockAccessor = (sessionId, reason) => {
+              const store = blocks.storeFor(sessionId)
+              const current = typeof store?.getSnapshot === 'function' ? store.getSnapshot() : undefined
+              // Never overwrite another feature's block. Its send path is
+              // already gated, so our save can proceed without raising one.
+              if (current !== undefined) return null
+              blocks.set(sessionId, { reason })
+              return () => {
+                try {
+                  if (store.getSnapshot()?.reason === reason) blocks.set(sessionId, undefined)
+                } catch {
+                  /* ignore an already-forgotten session block */
+                }
+              }
+            }
+          }
+          return () => {
+            blockAccessor = null
+          }
+        }, 'time-expectation: save serialization')
+
         ctx.effect(
-          () => slots.inject('conversation.composer.dock', () => slots.register({
-            name: 'conversation.composer.dock',
+          () => slots.inject('conversation.input.right', () => slots.register({
+            name: 'conversation.input.right',
             id: 'time-expectation',
-            order: 5,
-          }, TimeExpectationDock)),
-          'time-expectation: composer dock',
+            order: 10,
+          }, TimeExpectationControl)),
+          'time-expectation: composer toolbar control',
         )
       }
 
       return {
-        inject: ['slots', 'locale'],
+        inject: ['slots', 'locale', 'conversation'],
         apply,
       }
     },

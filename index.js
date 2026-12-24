@@ -1,6 +1,6 @@
 import { TIME_CONSTANTS, buildContextText, buildEstimate, validManualMinutes } from './lib/time.js'
 import { createOverrideStore } from './lib/store.js'
-import { latestHumanPrompt } from './lib/transcript.js'
+import { humanPromptFromMessages, latestHumanPrompt } from './lib/transcript.js'
 
 export const inject = ['systemPrompt', 'webServer']
 
@@ -31,7 +31,7 @@ function statePayload(store, sessionId, session) {
   let latestInfo = null
 
   if (latest !== null) {
-    const applied = store.appliedFor(sessionId, latest.seq)
+    const applied = store.appliedFor(sessionId, latest.key)
     const estimate = buildEstimate(latest.text, applied)
     latestInfo = {
       seq: latest.seq,
@@ -180,7 +180,7 @@ function createRoutes(ctx, store) {
         store.clearPending(sessionId)
       } else {
         const latest = latestHumanPrompt(session)
-        store.setPending(sessionId, minutes, latest?.seq ?? null)
+        store.setPending(sessionId, minutes, latest?.key ?? null)
       }
       sendJson(res, 200, statePayload(store, sessionId, session))
     }),
@@ -189,6 +189,41 @@ function createRoutes(ctx, store) {
 
 export function apply(ctx) {
   const store = createOverrideStore()
+  const claims = new Map()
+  const contextTextFor = (session) => {
+    if (!session || typeof session.id !== 'string') return ''
+    const claimed = claims.get(session.id)
+    if (claimed !== undefined) {
+      const manual = claimed.key === null ? null : store.appliedFor(session.id, claimed.key)
+      return buildContextText(buildEstimate(claimed.text, manual))
+    }
+    // Mid-turn plugin load/remount: the prompt is already committed, so it is
+    // safe to use the latest direct human message as the fallback.
+    const latest = latestHumanPrompt(session)
+    if (latest === null) return ''
+    return buildContextText(buildEstimate(latest.text, store.appliedFor(session.id, latest.key)))
+  }
+
+  // Claimed messages have not reached the Session log when the first prompt
+  // assembly runs. Capture the authoritative decision here; step() refreshes
+  // runtime-context providers again after this waterfall and commits that
+  // refreshed snapshot before the first model request.
+  ctx.effect(
+    () => ctx.on('agent/pre-step', async (payload, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter' || payload.signal?.aborted) return decision
+      const human = humanPromptFromMessages(decision.messages)
+      if (human !== null) {
+        const sessionId = payload.agent?.id ?? payload.agent?.session?.id
+        if (typeof sessionId === 'string') {
+          if (human.key !== null) store.resolveFor(sessionId, human.key)
+          claims.set(sessionId, human)
+        }
+      }
+      return decision
+    }),
+    'time-expectation: pre-step prompt capture',
+  )
 
   ctx.effect(
     () => ctx.systemPrompt.context({
@@ -198,10 +233,7 @@ export function apply(ctx) {
       interpolate: false,
       text: (context) => {
         const session = context?.session ?? context?.agent?.session
-        const latest = latestHumanPrompt(session)
-        if (latest === null || latest.text.trim().length === 0) return ''
-        const manual = store.resolveFor(session.id, latest.seq)
-        return buildContextText(buildEstimate(latest.text, manual))
+        return contextTextFor(session)
       },
     }),
     'time-expectation: runtime context',

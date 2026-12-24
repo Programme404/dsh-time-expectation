@@ -21,10 +21,15 @@ function mountHostTest(sessionId = 'session-test') {
   const session = { id: sessionId, snapshotEvents: () => events }
   let events = []
   let contextDefinition
+  let preStepListener
   const routes = new Map()
   const ctx = {
     effect(setup) {
       return setup()
+    },
+    on(name, listener) {
+      if (name === 'agent/pre-step') preStepListener = listener
+      return () => {}
     },
     systemPrompt: {
       context(definition) {
@@ -49,6 +54,10 @@ function mountHostTest(sessionId = 'session-test') {
   return {
     routes,
     contextText: () => contextDefinition.text({ session }),
+    preStep: async (messages) => {
+      const payload = { agent: { id: sessionId, session }, messages, signal: new AbortController().signal }
+      return preStepListener(payload, async () => ({ kind: 'enter', messages }))
+    },
     setEvents: (next) => { events = next },
     pushEvent: (event) => { events = [...events, event] },
   }
@@ -125,13 +134,17 @@ test('manual override is applied to exactly one new human turn', async () => {
     body: { sessionId: 'session-test', minutes: 9 },
   })
   assert.equal(response.status, 200)
-  assert.deepEqual(response.body.pending, { minutes: 9, afterSeq: 10 })
+  assert.deepEqual(response.body.pending, { minutes: 9, afterId: 'm-10' })
 
   // Still the existing turn: the pending value applies to the next human message.
   assert.equal(host.contextText().includes('自动估算'), true)
   assert.equal(host.contextText().includes('约 3 分钟'), true)
 
-  host.pushEvent(humanEvent(19, 'y'.repeat(801)))
+  // The next prompt is still claimed, not committed to the Session log when
+  // the first assembly runs. The pre-step capture must feed the provider.
+  const nextEvent = humanEvent(19, 'y'.repeat(801))
+  await host.preStep([nextEvent.data])
+  host.pushEvent(nextEvent)
   const manualText = host.contextText()
   assert.match(manualText, /用户手动调整/)
   assert.match(manualText, /约 9 分钟/)
@@ -140,11 +153,33 @@ test('manual override is applied to exactly one new human turn', async () => {
   // Repeated assembly within the same turn returns the same binding.
   assert.equal(host.contextText(), manualText)
 
-  host.pushEvent(humanEvent(20, '短问题'))
+  const followingEvent = humanEvent(20, '短问题')
+  await host.preStep([followingEvent.data])
+  host.pushEvent(followingEvent)
   const nextText = host.contextText()
   assert.match(nextText, /自动估算/)
   assert.match(nextText, /约 1 分钟/)
   assert.doesNotMatch(nextText, /用户手动调整/)
+})
+
+test('the first claimed prompt gets its estimate before it enters the Session log', async () => {
+  const host = mountHostTest()
+  const override = host.routes.get('/api/time-expectation/override')
+  await callRoute(override, {
+    method: 'POST',
+    url: '/api/time-expectation/override',
+    body: { sessionId: 'session-test', minutes: 4 },
+  })
+
+  // A fresh session has no committed user/message yet.
+  assert.equal(host.contextText(), '')
+  const first = humanEvent(1, 'x'.repeat(201))
+  await host.preStep([first.data])
+  const text = host.contextText()
+  assert.match(text, /用户手动调整/)
+  assert.match(text, /约 4 分钟/)
+  assert.match(text, /自动估算为 2 分钟/)
+  assert.match(text, /约 201 个字符/)
 })
 
 test('override rejects invalid values and null clears pending state', async () => {
