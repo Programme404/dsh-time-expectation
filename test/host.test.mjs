@@ -6,6 +6,17 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 
 import { apply, inject } from '../index.js'
+import { SAMPLE_FILE } from '../lib/history.js'
+import { trainCandidate } from '../lib/trainer.js'
+import { syntheticSamples } from './synthetic.mjs'
+
+const USAGE = {
+  inputTokens: 200,
+  cacheReadTokens: 800,
+  cacheWriteTokens: 0,
+  outputTokens: 40,
+  totalTokens: 1040,
+}
 
 function humanEvent(seq, text) {
   return {
@@ -23,6 +34,7 @@ function humanEvent(seq, text) {
 function jsonStream(text) {
   return (async function* () {
     yield { type: 'text-delta', index: 0, text }
+    yield { type: 'usage', usage: USAGE }
     yield { type: 'finish', reason: { kind: 'stop' } }
   })()
 }
@@ -30,7 +42,7 @@ function jsonStream(text) {
 function mountHostTest(t, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-time-expectation-host-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const historyFile = path.join(dir, 'history.json')
+  const sampleFile = path.join(dir, SAMPLE_FILE)
   const sessionId = 'session-test'
   let events = []
   const session = { id: sessionId, snapshotEvents: () => events }
@@ -41,6 +53,7 @@ function mountHostTest(t, options = {}) {
   const responses = options.responses ?? ['{"estimatedSeconds":180,"complexity":"moderate","reason":"需要修改代码并验证"}']
   let responseIndex = 0
   const llm = options.llm ?? {
+    resolveModelInfo: () => Promise.resolve({ reasoning: { efforts: [{ id: 'off' }, { id: 'high' }] } }),
     stream(request) {
       calls.push(request)
       const response = responses[Math.min(responseIndex, responses.length - 1)]
@@ -70,7 +83,8 @@ function mountHostTest(t, options = {}) {
     },
     logger: { warn() {} },
   }
-  apply(ctx, { historyFile, estimateTimeoutMs: 2000 })
+  if (typeof options.beforeApply === 'function') options.beforeApply(dir)
+  apply(ctx, { dataDir: dir, autoTrain: false, estimateTimeoutMs: 2000 })
 
   const before = () => events.length
   const state = async () => {
@@ -85,7 +99,7 @@ function mountHostTest(t, options = {}) {
     ctx,
     calls,
     routes,
-    historyFile,
+    sampleFile,
     state,
     contextText: () => contextDefinition.text({ session }),
     setEvents: (next) => { events = next },
@@ -159,7 +173,7 @@ test('waits for the model estimate before the first step and injects its complex
   assert.equal(state.current.status, 'estimated')
   assert.equal(state.current.estimatedSeconds, 420)
   assert.equal(state.current.complexity, 'complex')
-  assert.equal(state.current.fallback, false)
+    assert.equal(state.current.fallback, false)
   const context = host.contextText()
   assert.match(context, /本轮处理时间预估/)
   assert.match(context, /约需 7 分钟/)
@@ -167,7 +181,7 @@ test('waits for the model estimate before the first step and injects its complex
   assert.match(context, /不是硬性截止时间/)
 })
 
-test('records actual execution time and feeds completed results into the next estimate', async (t) => {
+test('records actual time, keeps the cloud prompt cacheable, and reports token/cache usage', async (t) => {
   const host = mountHostTest(t, {
     responses: [
       '{"estimatedSeconds":20,"complexity":"simple","reason":"简单解释"}',
@@ -186,21 +200,33 @@ test('records actual execution time and feeds completed results into the next es
   assert.equal(state.current.historyRecorded, true)
   assert.equal(state.history.samples, 1)
   assert.equal(state.history.byComplexity.simple.count, 1)
-  assert.equal(fs.existsSync(host.historyFile), true)
+  assert.equal(fs.existsSync(host.sampleFile), true)
 
-  const saved = JSON.parse(fs.readFileSync(host.historyFile, 'utf8'))
-  assert.equal(saved.records.length, 1)
-  assert.equal(saved.records[0].complexity, 'simple')
-  assert.equal(saved.records[0].estimatedSeconds, 20)
+  const saved = fs.readFileSync(host.sampleFile, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line))
+  assert.equal(saved.length, 1)
+  assert.equal(saved[0].complexity, 'simple')
+  assert.equal(saved[0].baseSeconds, 20)
+  assert.equal(saved[0].featureVersion, 'v1')
+  assert.equal(saved[0].features.length, 18)
 
   const second = humanEvent(2, '还是这个术语，换个说法解释')
   await host.preStep([second.data], 2)
   assert.equal(host.calls.length, 2)
-  assert.match(host.calls[1].system, /"samples":1/)
-  assert.match(host.calls[1].system, /"medianRatio":/)
+  assert.equal(host.calls[0].system, host.calls[1].system)
+  assert.doesNotMatch(host.calls[1].system, /"samples":|medianRatio|"history"/)
+  assert.equal(host.calls[0].reasoningEffort, 'off')
+  assert.equal(host.calls[1].reasoningEffort, 'off')
+  assert.equal(host.calls[1].maxTokens, 512)
   assert.match(host.calls[1].messages[0].content[0].text, /换个说法解释/)
   assert.match(host.contextText(), /约需 15 秒/)
-  assert.equal((await host.state()).current.status, 'estimated')
+  const finalState = await host.state()
+  assert.equal(finalState.current.status, 'estimated')
+  assert.equal(finalState.usage.calls, 2)
+  assert.equal(finalState.usage.successfulCalls, 2)
+  assert.equal(finalState.usage.cacheReported, true)
+  assert.equal(finalState.usage.cacheHitRate, 0.8)
+  assert.equal(finalState.usage.medianPromptTokens, 1000)
+  assert.equal(finalState.usage.medianOutputTokens, 40)
 })
 
 test('falls back safely when model estimation fails and never blocks the task', async (t) => {
@@ -248,4 +274,24 @@ test('exposes only loopback GET state and validates the session id', async (t) =
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', origin: 'https://evil.example' })).status, 403)
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', method: 'POST' })).status, 405)
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=' })).status, 400)
+})
+
+test('uses a locally trained calibration model when one has passed validation', async (t) => {
+  const host = mountHostTest(t, {
+    beforeApply(dir) {
+      const trained = trainCandidate(syntheticSamples(80))
+      assert.equal(trained.accepted, true)
+      fs.writeFileSync(path.join(dir, 'model.v1.json'), JSON.stringify(trained.model))
+    },
+  })
+  const first = humanEvent(1, '请检查并修改这个模块，然后运行测试')
+  await host.preStep([first.data], 1)
+  const state = await host.state()
+  assert.equal(state.model.sampleCount, 80)
+  assert.equal(state.current.calibration.source, 'mlp')
+  assert.equal(state.current.calibration.modelSampleCount, 80)
+  assert.equal(state.current.baseSeconds, 180)
+  assert.ok(Number.isFinite(state.current.estimatedSeconds))
+  assert.ok(state.current.estimatedSeconds >= 5 && state.current.estimatedSeconds <= 86400)
+  assert.ok(state.current.calibration.blendAlpha > 0)
 })

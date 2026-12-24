@@ -1,12 +1,23 @@
+import path from 'node:path'
+
 import { buildTaskContextText, countPromptChars, fallbackEstimateSeconds } from './lib/time.js'
 import { estimateTask, ESTIMATE_TIMEOUT_MS } from './lib/estimator.js'
-import { createHistoryStore, defaultHistoryPath } from './lib/history.js'
+import { createHistoryStore, defaultDataDir } from './lib/history.js'
+import { FEATURE_VERSION, extractFeatures, shrunkResidualFor } from './lib/features.js'
+import { createUsageStore, usageEntryFromResult, USAGE_FILE } from './lib/usage.js'
+import { createModelManager } from './lib/model-manager.js'
 import { humanPromptFromMessages, recentConversationContext } from './lib/transcript.js'
 
 export const inject = ['systemPrompt', 'webServer', 'llm']
 
 const ROUTE_PREFIX = '/api/time-expectation'
 const MAX_SESSION_ID_CHARS = 256
+const MIN_CALIBRATION_SECONDS = 5
+const MAX_CALIBRATION_SECONDS = 86400
+
+function clamp(value, low, high) {
+  return Math.min(high, Math.max(low, value))
+}
 
 function isValidSessionId(value) {
   return typeof value === 'string'
@@ -67,25 +78,30 @@ function publicRecord(record) {
     status: record.status,
     turn: record.turn ?? null,
     chars: record.chars,
+    baseSeconds: record.baseSeconds ?? null,
     estimatedSeconds: record.estimatedSeconds ?? null,
     complexity: record.complexity ?? null,
     reason: record.reason ?? '',
     fallback: record.fallback === true,
+    calibration: record.calibration ?? null,
     actualMs: record.actualMs ?? null,
     outcome: record.outcome ?? null,
     historyRecorded: record.historyRecorded === true,
+    estimatorError: record.estimatorError ?? null,
   }
 }
 
-function statePayload(claims, history, sessionId) {
+function statePayload(claims, history, usageStore, modelManager, sessionId) {
   return {
     ok: true,
     current: publicRecord(claims.get(sessionId)),
     history: history.summary(),
+    model: modelManager.info(),
+    usage: usageStore.summary(),
   }
 }
 
-function createRoutes(ctx, claims, history) {
+function createRoutes(ctx, claims, history, usageStore, modelManager) {
   return [{
     kind: 'exact',
     path: `${ROUTE_PREFIX}/state`,
@@ -104,7 +120,7 @@ function createRoutes(ctx, claims, history) {
           sendJson(res, 400, { ok: false, error: 'INVALID_SESSION', message: 'invalid sessionId' })
           return
         }
-        sendJson(res, 200, statePayload(claims, history, sessionId))
+        sendJson(res, 200, statePayload(claims, history, usageStore, modelManager, sessionId))
       } catch (error) {
         ctx.logger?.warn?.(`time-expectation state route failed: ${error?.stack ?? error}`)
         sendJson(res, 500, { ok: false, error: 'INTERNAL', message: String(error?.message ?? error) })
@@ -114,14 +130,34 @@ function createRoutes(ctx, claims, history) {
 }
 
 export function apply(ctx, config = {}) {
-  const historyFile = typeof config.historyFile === 'string' && config.historyFile !== ''
-    ? config.historyFile
-    : defaultHistoryPath()
+  const dataDir = typeof config.dataDir === 'string' && config.dataDir !== ''
+    ? config.dataDir
+    : (typeof config.historyFile === 'string' && config.historyFile !== ''
+        ? path.dirname(config.historyFile)
+        : defaultDataDir())
   const estimateTimeoutMs = Number.isFinite(config.estimateTimeoutMs) && config.estimateTimeoutMs > 0
     ? config.estimateTimeoutMs
     : ESTIMATE_TIMEOUT_MS
-  const history = createHistoryStore(historyFile)
+  const history = createHistoryStore(dataDir)
+  const usageStore = createUsageStore(path.join(dataDir, USAGE_FILE))
+  const modelManager = createModelManager({
+    dataDir,
+    logger: ctx.logger,
+    autoTrain: config.autoTrain !== false,
+    trainDelayMs: config.trainDelayMs,
+    minNewSamples: config.minNewSamples,
+    trainerOptions: config.trainerOptions,
+  })
   const claims = new Map()
+
+  ctx.effect(() => () => modelManager.dispose(), 'time-expectation: model manager')
+
+  // A startup with enough samples may catch up an overdue calibration model.
+  try {
+    modelManager.maybeTrain(history.trainingRecords())
+  } catch (error) {
+    ctx.logger?.warn?.(`time-expectation: initial training check failed: ${error?.message ?? error}`)
+  }
 
   ctx.effect(
     () => ctx.systemPrompt.context({
@@ -157,10 +193,14 @@ export function apply(ctx, config = {}) {
         turn: payload.turn,
         chars: countPromptChars(human.text),
         status: 'estimating',
+        baseSeconds: null,
         estimatedSeconds: null,
         complexity: null,
         reason: '',
         fallback: false,
+        calibration: { source: 'pending' },
+        features: null,
+        featureVersion: FEATURE_VERSION,
         estimatorError: null,
         createdAt: Date.now(),
         startedAt: null,
@@ -172,11 +212,13 @@ export function apply(ctx, config = {}) {
 
       let recentContext = ''
       try {
-        recentContext = recentConversationContext(payload.agent?.session, human.key)
+        recentContext = recentConversationContext(payload.agent?.session, human.key, 3, 300)
       } catch {
         recentContext = ''
       }
-      const historySummary = history.summary()
+      const provider = payload.modelSelection?.provider ?? ''
+      const model = payload.modelSelection?.model ?? ''
+      const startedAt = Date.now()
       try {
         const estimate = await estimateTask({
           llm: ctx.llm,
@@ -184,26 +226,76 @@ export function apply(ctx, config = {}) {
           sessionId,
           promptText: human.text,
           recentContext,
-          historySummary,
           signal: payload.signal,
           timeoutMs: estimateTimeoutMs,
         })
-        record.estimatedSeconds = estimate.estimatedSeconds
-        record.complexity = estimate.complexity
-        record.reason = estimate.reason
-      } catch (error) {
+        usageStore.record(usageEntryFromResult({
+          at: Date.now(),
+          ok: true,
+          provider,
+          model,
+          latencyMs: Date.now() - startedAt,
+          usage: estimate.usage,
+        }))
         if (payload.signal?.aborted) {
-          record.estimatorError = String(error?.message ?? error)
+          record.estimatorError = 'cancelled'
           return decision
         }
+
+        record.baseSeconds = estimate.estimatedSeconds
+        record.complexity = estimate.complexity
+        record.reason = estimate.reason
+
+        const priorSamples = history.records()
+        const features = extractFeatures({
+          promptText: human.text,
+          recentContext,
+          baseSeconds: estimate.estimatedSeconds,
+          complexity: estimate.complexity,
+          historySamples: priorSamples,
+        })
+        record.features = features
+
+        const neural = modelManager.calibrate(estimate.estimatedSeconds, features)
+        if (neural !== null) {
+          record.estimatedSeconds = neural.estimatedSeconds
+          record.calibration = {
+            source: 'mlp',
+            modelVersion: neural.modelVersion,
+            modelSampleCount: neural.modelSampleCount,
+            blendAlpha: Number(neural.blendAlpha.toFixed(3)),
+          }
+        } else {
+          const residual = priorSamples.length >= 2
+            ? shrunkResidualFor(priorSamples, estimate.complexity)
+            : 0
+          const calibrated = clamp(Math.round(estimate.estimatedSeconds * Math.exp(residual)), MIN_CALIBRATION_SECONDS, MAX_CALIBRATION_SECONDS)
+          record.estimatedSeconds = calibrated
+          record.calibration = Math.abs(residual) > 1e-6
+            ? { source: 'median-history', historySamples: priorSamples.length }
+            : { source: 'llm-base' }
+        }
+        record.startedAt = Date.now()
+        record.status = 'estimated'
+      } catch (error) {
+        usageStore.record(usageEntryFromResult({
+          at: Date.now(),
+          ok: false,
+          provider,
+          model,
+          latencyMs: Date.now() - startedAt,
+          usage: error?.usage,
+          errorCode: error?.code ?? error?.name ?? 'ESTIMATOR_ERROR',
+        }))
+        record.estimatorError = String(error?.message ?? error)
+        if (payload.signal?.aborted) return decision
         record.estimatedSeconds = fallbackEstimateSeconds(record.chars)
         record.fallback = true
-        record.estimatorError = String(error?.message ?? error)
+        record.calibration = { source: 'fallback' }
+        record.startedAt = Date.now()
+        record.status = 'estimated'
         ctx.logger?.warn?.(`time-expectation: estimator failed, using rough fallback: ${record.estimatorError}`)
       }
-
-      record.startedAt = Date.now()
-      record.status = 'estimated'
       return decision
     }),
     'time-expectation: estimate before first step',
@@ -223,21 +315,33 @@ export function apply(ctx, config = {}) {
 
       if (record.outcome === 'completed'
         && record.fallback !== true
+        && Number.isFinite(record.baseSeconds)
+        && record.baseSeconds > 0
         && Number.isFinite(record.estimatedSeconds)
         && record.estimatedSeconds > 0
-        && record.complexity !== null) {
-        const result = history.record({
-          at: endedAt,
+        && record.complexity !== null
+        && Array.isArray(record.features)) {
+        const actualSeconds = Math.max(1, Math.round(record.actualMs / 1000))
+        const recorded = history.record({
           messageId: record.key,
-          complexity: record.complexity,
-          estimatedSeconds: record.estimatedSeconds,
+          at: endedAt,
+          baseSeconds: record.baseSeconds,
           actualMs: record.actualMs,
+          actualSeconds,
+          complexity: record.complexity,
           chars: record.chars,
-          outcome: record.outcome,
+          outcome: 'completed',
+          features: record.features,
+          featureVersion: record.featureVersion,
+          calibrationSource: record.calibration?.source,
         })
-        record.historyRecorded = result?.recorded === true
-        if (result?.persisted === false) {
-          ctx.logger?.warn?.('time-expectation: could not persist history (kept in memory)')
+        record.historyRecorded = recorded === true
+        if (recorded) {
+          try {
+            modelManager.maybeTrain(history.trainingRecords())
+          } catch (error) {
+            ctx.logger?.warn?.(`time-expectation: training schedule failed: ${error?.message ?? error}`)
+          }
         }
       }
     }),
@@ -245,7 +349,8 @@ export function apply(ctx, config = {}) {
   )
 
   ctx.effect(() => {
-    const disposers = createRoutes(ctx, claims, history).map((definition) => ctx.webServer.register(definition))
+    const disposers = createRoutes(ctx, claims, history, usageStore, modelManager)
+      .map((definition) => ctx.webServer.register(definition))
     return () => {
       for (const dispose of disposers.splice(0)) dispose()
     }

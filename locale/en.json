@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Time expectation",
-    "description": "Counts characters while composing. After you send, the selected model makes one tool-free call to assess task complexity and estimate execution time before the task runs. Completed durations are recorded and fed into later estimates as calibration; estimates are soft cues, not deadlines. This adds one auxiliary model call and a short wait before each task."
+    "description": "Counts characters while composing. After you send, the selected model makes one short, tool-free call with a fixed prompt to give a task-complexity baseline; a locally trained shallow MLP calibrates it from actual durations before the task runs. Completed durations and prediction-time features are recorded, and the model retrains in the background. The cloud call has prompt/output budgets and reuses a static prefix for caching. Estimates are soft cues, not deadlines."
   }
 }

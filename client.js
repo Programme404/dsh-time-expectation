@@ -33,7 +33,12 @@
         'complexity.very_complex': '大型',
         title: '发送后先由模型评估任务复杂度与处理用时，再执行任务；完成时记录实际用时。',
         reasonLabel: '估算依据：{reason}',
-        historyNote: '已参考 {n} 次历史任务校准',
+        calibrationLabel: '校准方式：{source}',
+        'calibration.mlp': '本地浅层网络（{n} 个训练样本）',
+        'calibration.median': '历史中位数（{n} 条记录）',
+        'calibration.llm': '云端模型基准',
+        usageNote: '云端估算：{calls} 次调用，输入中位 {prompt} tokens，缓存命中 {cache}，输出中位 {output} tokens',
+        cacheUnknown: '未上报',
         durSeconds: '{n} 秒',
         durMinutes: '{n} 分钟',
         durMinutesSeconds: '{m} 分 {s} 秒',
@@ -55,7 +60,12 @@
         'complexity.very_complex': 'Large',
         title: 'After sending, the model assesses task complexity and duration before the task runs; actual time is recorded at completion.',
         reasonLabel: 'Model rationale: {reason}',
-        historyNote: 'Calibrated with {n} past task(s)',
+        calibrationLabel: 'Calibration: {source}',
+        'calibration.mlp': 'local shallow network ({n} training samples)',
+        'calibration.median': 'historical median ({n} records)',
+        'calibration.llm': 'cloud model baseline',
+        usageNote: 'Cloud estimate: {calls} call(s), median prompt {prompt} tokens, cache hit {cache}, median output {output} tokens',
+        cacheUnknown: 'not reported',
         durSeconds: '{n}s',
         durMinutes: '{n} min',
         durMinutesSeconds: '{m}m {s}s',
@@ -225,9 +235,31 @@
         if (typeof current.reason === 'string' && current.reason !== '') {
           titleParts.push(tt('reasonLabel', { reason: current.reason }))
         }
-        const historicalSamples = snapshot?.history?.samples
-        if (Number.isInteger(historicalSamples) && historicalSamples > 0) {
-          titleParts.push(tt('historyNote', { n: historicalSamples }))
+        const calibration = current.calibration
+        if (calibration && typeof calibration === 'object') {
+          if (calibration.source === 'mlp') {
+            titleParts.push(tt('calibrationLabel', {
+              source: tt('calibration.mlp', { n: calibration.modelSampleCount ?? 0 }),
+            }))
+          } else if (calibration.source === 'median-history') {
+            titleParts.push(tt('calibrationLabel', {
+              source: tt('calibration.median', { n: calibration.historySamples ?? 0 }),
+            }))
+          } else if (calibration.source === 'llm-base') {
+            titleParts.push(tt('calibrationLabel', { source: tt('calibration.llm') }))
+          }
+        }
+        const usage = snapshot?.usage
+        if (usage && Number.isInteger(usage.calls) && usage.calls > 0) {
+          const cache = usage.cacheReported && Number.isFinite(usage.cacheHitRate)
+            ? `${Math.round(usage.cacheHitRate * 100)}%`
+            : tt('cacheUnknown')
+          titleParts.push(tt('usageNote', {
+            calls: usage.calls,
+            prompt: usage.medianPromptTokens ?? 0,
+            cache,
+            output: usage.medianOutputTokens ?? 0,
+          }))
         }
         const title = titleParts.join('\n')
 
