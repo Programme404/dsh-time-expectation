@@ -11,6 +11,7 @@ import { createTurnSpeedTracker } from './lib/turn-speed.js'
 import { createTurnTimingStore } from './lib/turn-timings.js'
 import {
   beginBlockingWait,
+  checkpointTaskTiming,
   endBlockingWait,
   finishTaskTiming,
   networkRetryWaitId,
@@ -112,6 +113,23 @@ function statePayload(claims, history, usageStore, modelManager, turnSpeed, sess
   }
 }
 
+function resumeSourceOf(messages) {
+  if (!Array.isArray(messages)) return false
+  let reportRequested = false
+  let continuation = false
+  for (const message of messages) {
+    if (message?.role !== 'user') continue
+    const source = message.source
+    if (source?.kind === 'pause-report') {
+      if (source.summary === 'Pause report request') reportRequested = true
+      else if (source.summary === 'Continue paused task') continuation = true
+    } else if (source?.kind === 'goal') {
+      continuation = true
+    }
+  }
+  return continuation && !reportRequested
+}
+
 function createSessionReadRoute(ctx, routePath, payload) {
   return {
     kind: 'exact',
@@ -178,6 +196,36 @@ export function apply(ctx, config = {}) {
   })
   const claims = new Map()
 
+  function pauseReportService() {
+    if (typeof ctx.get !== 'function') return undefined
+    try {
+      return ctx.get('pauseReport')
+    } catch {
+      return undefined
+    }
+  }
+
+  function pauseIsActive(sessionId) {
+    const pauseReport = pauseReportService()
+    if (!pauseReport || typeof pauseReport.isPausing !== 'function') return false
+    try {
+      return pauseReport.isPausing(sessionId) === true
+    } catch {
+      return false
+    }
+  }
+
+  function continuedInstruction(text) {
+    const pauseReport = pauseReportService()
+    if (!pauseReport || typeof pauseReport.parseContinuation !== 'function') return null
+    try {
+      const instruction = pauseReport.parseContinuation(text)
+      return typeof instruction === 'string' && instruction !== '' ? instruction : null
+    } catch {
+      return null
+    }
+  }
+
   ctx.effect(() => () => modelManager.dispose(), 'time-expectation: model manager')
 
   // A startup with enough samples may catch up an overdue calibration model.
@@ -196,7 +244,11 @@ export function apply(ctx, config = {}) {
       text: (context) => {
         const session = context?.session ?? context?.agent?.session
         if (!session) return ''
-        return buildTaskContextText(claims.get(session.id))
+        const record = claims.get(session.id)
+        // A paused task and its progress-report turn keep the saved estimate,
+        // but the report must not be framed as a new execution of the task.
+        if (record?.status === 'paused') return ''
+        return buildTaskContextText(record)
       },
     }),
     'time-expectation: task context',
@@ -208,38 +260,87 @@ export function apply(ctx, config = {}) {
       if (decision.kind !== 'enter' || payload.signal?.aborted) return decision
       if (payload.step !== 1) return decision
       if (payload.agent?.session?.header?.origin === 'subagent') return decision
-      const human = humanPromptFromMessages(decision.messages)
-      if (human === null) return decision
       const sessionId = payload.agent?.id ?? payload.agent?.session?.id
       if (typeof sessionId !== 'string') return decision
-
       const existing = claims.get(sessionId)
-      if (existing !== undefined && existing.key === human.key) return decision
+      const human = humanPromptFromMessages(decision.messages)
 
-      const record = {
-        key: human.key,
-        turn: payload.turn,
-        chars: countPromptChars(human.text),
-        status: 'estimating',
-        baseSeconds: null,
-        estimatedSeconds: null,
-        complexity: null,
-        reason: '',
-        fallback: false,
-        calibration: { source: 'pending' },
-        features: null,
-        blockingWaits: null,
-        featureVersion: FEATURE_VERSION,
-        estimatorError: null,
-        createdAt: Date.now(),
-        startedAt: null,
-        actualMs: null,
-        wallMs: null,
-        waitingMs: null,
-        outcome: null,
-        historyRecorded: false,
+      if (human === null) {
+        // Continuing without a new instruction (a resumed Goal or the pause
+        // plugin's continue notice) keeps the saved estimate and restarts the
+        // timer; the progress-report turn deliberately does not.
+        if (existing?.status === 'paused' && resumeSourceOf(decision.messages)) {
+          existing.status = 'estimated'
+          existing.startedAt = Date.now()
+          existing.turn = payload.turn
+          existing.outcome = null
+          existing.blockingWaits = null
+        }
+        return decision
       }
-      claims.set(sessionId, record)
+
+      const rawInstruction = existing?.status === 'paused' ? continuedInstruction(human.text) : null
+      const continuingPaused = rawInstruction !== null
+      if (!continuingPaused && existing !== undefined
+        && (existing.latestPromptKey ?? existing.key) === human.key) return decision
+
+      let record
+      let promptText
+      if (continuingPaused) {
+        record = existing
+        const previousText = typeof record.promptText === 'string' && record.promptText !== ''
+          ? record.promptText
+          : ''
+        promptText = previousText === '' ? rawInstruction : `${previousText}\n\n${rawInstruction}`
+        record.promptText = promptText
+        record.latestPromptKey = human.key
+        record.chars = countPromptChars(promptText)
+        record.turn = payload.turn
+        record.status = 'estimating'
+        record.baseSeconds = null
+        record.estimatedSeconds = null
+        record.complexity = null
+        record.reason = ''
+        record.fallback = false
+        record.calibration = { source: 'pending' }
+        record.features = null
+        record.estimatorError = null
+        record.startedAt = null
+        record.actualMs = null
+        record.wallMs = null
+        record.waitingMs = null
+        record.outcome = null
+        record.historyRecorded = false
+        record.blockingWaits = null
+      } else {
+        promptText = human.text
+        record = {
+          key: human.key,
+          latestPromptKey: human.key,
+          promptText,
+          turn: payload.turn,
+          chars: countPromptChars(promptText),
+          status: 'estimating',
+          baseSeconds: null,
+          estimatedSeconds: null,
+          complexity: null,
+          reason: '',
+          fallback: false,
+          calibration: { source: 'pending' },
+          features: null,
+          blockingWaits: null,
+          featureVersion: FEATURE_VERSION,
+          estimatorError: null,
+          createdAt: Date.now(),
+          startedAt: null,
+          actualMs: null,
+          wallMs: null,
+          waitingMs: null,
+          outcome: null,
+          historyRecorded: false,
+        }
+        claims.set(sessionId, record)
+      }
 
       let recentContext = ''
       try {
@@ -255,7 +356,7 @@ export function apply(ctx, config = {}) {
           llm: ctx.llm,
           modelSelection: payload.modelSelection,
           sessionId,
-          promptText: human.text,
+          promptText,
           recentContext,
           signal: payload.signal,
           timeoutMs: estimateTimeoutMs,
@@ -279,7 +380,7 @@ export function apply(ctx, config = {}) {
 
         const priorSamples = history.records()
         const features = extractFeatures({
-          promptText: human.text,
+          promptText,
           recentContext,
           baseSeconds: estimate.estimatedSeconds,
           complexity: estimate.complexity,
@@ -339,8 +440,21 @@ export function apply(ctx, config = {}) {
       if (event?.type !== 'turn/end') return
       const turn = event.data?.turn
       const record = claims.get(sessionId)
-      if (!record || record.status === 'done' || record.turn !== turn) return
+      if (!record || record.status === 'done' || record.status === 'paused' || record.turn !== turn) return
       const endedAt = Date.now()
+      const reason = event.data?.reason
+      if (reason?.kind === 'aborted'
+        && reason.reason?.kind === 'user'
+        && pauseIsActive(sessionId)
+        && checkpointTaskTiming(record, endedAt)) {
+        // The pause plugin took this turn after a step boundary. Keep the record
+        // for a later continue instead of treating the cancellation as a failed
+        // task; the report turn and the paused interval never enter its time.
+        record.status = 'paused'
+        record.outcome = null
+        record.completedAt = null
+        return
+      }
       const timing = finishTaskTiming(record, endedAt)
       record.wallMs = timing.wallMs
       record.waitingMs = timing.waitingMs
@@ -422,7 +536,7 @@ export function apply(ctx, config = {}) {
     () => ctx.on('session/event', (session, event) => {
       if (event?.type !== 'llm/retry' && event?.type !== 'llm/retry-started') return
       const record = claims.get(session?.id)
-      if (!record || record.status === 'done' || event.data?.turn !== record.turn) return
+      if (!record || record.status === 'done' || record.status === 'paused' || event.data?.turn !== record.turn) return
       const waitId = networkRetryWaitId(event.data)
       if (waitId === null) return
       const at = Number.isFinite(event.time) ? event.time : Date.now()

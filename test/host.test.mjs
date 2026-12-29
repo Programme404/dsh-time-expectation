@@ -7,6 +7,7 @@ import test from 'node:test'
 
 import { apply, inject } from '../index.js'
 import { SAMPLE_FILE } from '../lib/history.js'
+import { countPromptChars } from '../lib/time.js'
 import { trainCandidate } from '../lib/trainer.js'
 import { syntheticSamples } from './synthetic.mjs'
 
@@ -49,6 +50,8 @@ function mountHostTest(t, options = {}) {
   let contextDefinition
   const routes = new Map()
   const listeners = new Map()
+  const services = new Map()
+  if (options.pauseReport !== undefined) services.set('pauseReport', options.pauseReport)
   const calls = []
   const responses = options.responses ?? ['{"estimatedSeconds":180,"complexity":"moderate","reason":"需要修改代码并验证"}']
   let responseIndex = 0
@@ -80,6 +83,9 @@ function mountHostTest(t, options = {}) {
       if (!listeners.has(name)) listeners.set(name, [])
       listeners.get(name).push(listener)
       return () => {}
+    },
+    get(name) {
+      return services.get(name)
     },
     logger: { warn() {} },
   }
@@ -134,6 +140,61 @@ function mountHostTest(t, options = {}) {
       for (const listener of listeners.get('session/event') ?? []) listener(session, event)
     },
   }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const CONTINUED_PREFIX = '用户已输入新的指令，继续刚才暂停的任务。请保留之前的成果和上下文，并执行下面的新指令：\n\n'
+
+function pauseReportStub() {
+  const state = { active: false }
+  return {
+    state,
+    service: {
+      isPausing: () => state.active,
+      parseContinuation(text) {
+        if (typeof text !== 'string' || !text.startsWith(CONTINUED_PREFIX)) return null
+        const instruction = text.slice(CONTINUED_PREFIX.length)
+        return instruction === '' ? null : instruction
+      },
+    },
+  }
+}
+
+function reportMessage(id = 'pause-report-1') {
+  return {
+    id,
+    role: 'user',
+    content: [{ type: 'text', text: '【暂停任务 · 当前成果汇报】' }],
+    source: { kind: 'pause-report', form: 'notice', summary: 'Pause report request' },
+  }
+}
+
+function continueMessage() {
+  return {
+    id: 'pause-continue-1',
+    role: 'user',
+    content: [{ type: 'text', text: '请继续刚才暂停的任务。' }],
+    source: { kind: 'pause-report', form: 'notice', summary: 'Continue paused task' },
+  }
+}
+
+function goalRoundMessage() {
+  return {
+    id: 'goal-round-1',
+    role: 'user',
+    content: [{ type: 'text', text: '继续当前 Goal 轮次。' }],
+    source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 },
+  }
+}
+
+function pauseAbort(host, turn) {
+  host.sessionEvent({
+    type: 'turn/end',
+    seq: 999,
+    time: Date.now(),
+    data: { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+  })
 }
 
 async function callRoute(route, { method = 'GET', url, remoteAddress = '127.0.0.1', host = '127.0.0.1:58633', origin } = {}) {
@@ -388,6 +449,131 @@ test('does not add aborted tasks to the duration history', async (t) => {
   assert.equal(state.current.historyRecorded, false)
   assert.equal(state.history.samples, 0)
 })
+
+test('manual pause freezes timing and a new instruction merges the earlier prompt and time', async (t) => {
+  const pause = pauseReportStub()
+  const host = mountHostTest(t, {
+    pauseReport: pause.service,
+    responses: [
+      '{"estimatedSeconds":120,"complexity":"moderate","reason":"先完成原任务"}',
+      '{"estimatedSeconds":180,"complexity":"complex","reason":"加入新的修改要求"}',
+    ],
+  })
+  const original = '请先完成暂停插件与时间预期'
+  await host.preStep([humanEvent(1, original).data], 1)
+  const preStart = Date.now()
+  await sleep(120)
+  pause.state.active = true
+  pauseAbort(host, 1)
+  const preObserved = Date.now() - preStart
+
+  let state = await host.state()
+  assert.equal(state.current.status, 'paused')
+  assert.equal(state.current.turn, 1)
+  assert.equal(state.current.actualMs, null)
+  assert.equal(state.current.estimatedSeconds, 120)
+  assert.equal(state.history.samples, 0)
+  assert.equal(host.contextText(), '')
+
+  pause.state.active = false
+  await host.preStep([reportMessage()], 2)
+  host.endTurn(2, 'completed')
+  state = await host.state()
+  assert.equal(state.current.status, 'paused')
+  assert.equal(state.current.turn, 1)
+  assert.equal(state.history.samples, 0)
+  assert.equal(host.contextText(), '')
+
+  await sleep(300)
+  const instruction = '同时把暂停前的提示词和时间计入统计'
+  await host.preStep([humanEvent(3, `${CONTINUED_PREFIX}${instruction}`).data], 3)
+  state = await host.state()
+  assert.equal(state.current.status, 'estimated')
+  assert.equal(state.current.turn, 3)
+  assert.equal(state.current.estimatedSeconds, 180)
+  assert.equal(state.current.chars, countPromptChars(`${original}\n\n${instruction}`))
+  assert.match(host.contextText(), /约需 3 分钟/)
+  assert.equal(host.calls.length, 2)
+  const sent = host.calls[1].messages[0].content[0].text
+  assert.match(sent, /请先完成暂停插件与时间预期/)
+  assert.match(sent, /同时把暂停前的提示词和时间计入统计/)
+
+  const postStart = Date.now()
+  await sleep(40)
+  const postObserved = Date.now() - postStart
+  host.endTurn(3, 'completed')
+  const final = await host.state()
+  assert.equal(final.current.status, 'done')
+  assert.equal(final.current.outcome, 'completed')
+  assert.equal(final.current.actualMs, final.current.wallMs)
+  assert.equal(final.history.samples, 1)
+
+  const saved = fs.readFileSync(host.sampleFile, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line))
+  assert.equal(saved.length, 1)
+  assert.equal(saved[0].messageId, 'm-1')
+  assert.equal(saved[0].chars, countPromptChars(`${original}\n\n${instruction}`))
+  assert.equal(saved[0].actualMs, final.current.actualMs)
+  assert.ok(
+    final.current.actualMs >= preObserved + postObserved - 5,
+    `actualMs=${final.current.actualMs} observed=${preObserved}+${postObserved}`,
+  )
+  assert.ok(
+    final.current.actualMs < preObserved + postObserved + 200,
+    `paused interval leaked into actualMs=${final.current.actualMs}`,
+  )
+})
+
+for (const [label, source] of [
+  ['pause continue notice', continueMessage],
+  ['resumed goal round', goalRoundMessage],
+]) {
+  test(`continuing on a ${label} resumes the same estimate without re-estimating`, async (t) => {
+    const pause = pauseReportStub()
+    const host = mountHostTest(t, {
+      pauseReport: pause.service,
+      responses: ['{"estimatedSeconds":120,"complexity":"moderate","reason":"继续原任务"}'],
+    })
+    await host.preStep([humanEvent(1, '会暂停后继续的长任务').data], 1)
+    const preStart = Date.now()
+    await sleep(80)
+    pause.state.active = true
+    pauseAbort(host, 1)
+    const preObserved = Date.now() - preStart
+
+    pause.state.active = false
+    await host.preStep([reportMessage()], 2)
+    host.endTurn(2, 'completed')
+    let state = await host.state()
+    assert.equal(state.current.status, 'paused')
+    assert.equal(state.history.samples, 0)
+
+    await sleep(250)
+    await host.preStep([source()], 3)
+    state = await host.state()
+    assert.equal(state.current.status, 'estimated')
+    assert.equal(state.current.turn, 3)
+    assert.equal(state.current.estimatedSeconds, 120)
+    assert.equal(host.calls.length, 1)
+
+    const postStart = Date.now()
+    await sleep(30)
+    const postObserved = Date.now() - postStart
+    host.endTurn(3, 'completed')
+    const final = await host.state()
+    assert.equal(final.current.status, 'done')
+    assert.equal(final.current.outcome, 'completed')
+    assert.equal(final.current.historyRecorded, true)
+    assert.equal(host.calls.length, 1)
+    assert.ok(
+      final.current.actualMs >= preObserved + postObserved - 5,
+      `actualMs=${final.current.actualMs} observed=${preObserved}+${postObserved}`,
+    )
+    assert.ok(
+      final.current.actualMs < preObserved + postObserved + 150,
+      `paused interval leaked into actualMs=${final.current.actualMs}`,
+    )
+  })
+}
 
 test('does not invoke the estimator on later steps of an already estimated turn', async (t) => {
   const host = mountHostTest(t)

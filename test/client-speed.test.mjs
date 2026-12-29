@@ -260,6 +260,7 @@ function createReactHarness() {
     let mounted = true
     let scheduled = false
     let error = null
+    let tree = null
 
     const renderer = {
       hooks,
@@ -267,6 +268,7 @@ function createReactHarness() {
       set cursor(value) { cursor = value },
       get pending() { return pending },
       get error() { return error },
+      get tree() { return tree },
       schedule,
       unmount,
     }
@@ -277,7 +279,7 @@ function createReactHarness() {
       pending = []
       current = renderer
       try {
-        Component(props)
+        tree = Component(props)
       } catch (failure) {
         error = failure
         throw failure
@@ -323,7 +325,7 @@ function createReactHarness() {
   return { React, createRenderer }
 }
 
-function createStateFetch(turnSpeed) {
+function createStateFetch(turnSpeed, current = null) {
   let stateCalls = 0
   const fetch = async (url) => {
     if (url.startsWith('api/time-expectation/state')) {
@@ -333,7 +335,7 @@ function createStateFetch(turnSpeed) {
         status: 200,
         json: async () => ({
           ok: true,
-          current: null,
+          current,
           turnSpeed,
           history: {},
           model: {},
@@ -472,6 +474,43 @@ test('shows a placeholder speed before the current turn has steps', async () => 
   )
   assert.equal(activity.counts.nodeValue, '9 轮 60 步')
   assert.equal(activity.dialogSpeed.nodeValue, '-- tok/s')
+
+  dock.unmount()
+})
+
+test('shows paused timing instead of an abnormal ending after a manual pause', async () => {
+  const document = createDom()
+  const mutations = createMutationObserver()
+  const state = createStateFetch(null, {
+    status: 'paused',
+    turn: 2,
+    chars: 8,
+    baseSeconds: 120,
+    estimatedSeconds: 120,
+    complexity: 'moderate',
+    reason: '暂停测试',
+    fallback: false,
+    calibration: { source: 'llm-base' },
+    actualMs: null,
+    wallMs: null,
+    waitingMs: null,
+    outcome: null,
+    historyRecorded: false,
+    estimatorError: null,
+  })
+
+  const { components, react } = loadClient(state.fetch, document, mutations.MutationObserver)
+  const Dock = components.get('time-expectation-estimate')
+  const dock = react.createRenderer(Dock, {
+    sessionId: 'session-test',
+    useSession: (selector) => selector({ running: false }),
+    useInput: (selector) => selector({ draft: '' }),
+  })
+
+  await waitFor(dock, () => dock.tree?.props?.status === 'paused', 'paused estimate line')
+  assert.equal(dock.tree.props.text, '已暂停计时 · 预计约 2 分钟')
+  assert.match(dock.tree.props.title, /暂停期间和进度汇报不计入任务用时/)
+  assert.doesNotMatch(dock.tree.props.text, /未正常完成/)
 
   dock.unmount()
 })

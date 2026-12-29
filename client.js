@@ -31,6 +31,9 @@
         fallbackEstimate: '模型估算暂不可用，暂按约 {est}',
         actual: '实际 {duration}',
         ended: '任务未正常完成',
+        paused: '已暂停计时',
+        pausedEstimate: '已暂停计时 · 预计约 {est}',
+        pausedNote: '暂停期间和进度汇报不计入任务用时；继续后累计暂停前的提示词和用时。',
         'complexity.simple': '轻量',
         'complexity.moderate': '常规',
         'complexity.complex': '复杂',
@@ -64,6 +67,9 @@
         fallbackEstimate: 'Estimate unavailable; rough fallback: {est}',
         actual: 'actual {duration}',
         ended: 'Task did not complete',
+        paused: 'Timing paused',
+        pausedEstimate: 'Timing paused · estimate {est}',
+        pausedNote: 'The pause and progress-report turn do not count toward task time; continuing keeps the earlier prompt and time.',
         'complexity.simple': 'Light',
         'complexity.moderate': 'Standard',
         'complexity.complex': 'Complex',
@@ -275,7 +281,9 @@
         const [snapshot, setSnapshot] = useState(null)
         const [timingData, setTimingData] = useState({ sessionId: null, records: EMPTY_TURN_TIMINGS })
         const currentStatus = snapshot?.current?.status
-        const needsCompletion = currentStatus !== undefined && currentStatus !== 'done'
+        const needsCompletion = currentStatus !== undefined
+          && currentStatus !== 'done'
+          && currentStatus !== 'paused'
         const completedTurn = snapshot?.current?.status === 'done'
           ? snapshot.current.turn
           : null
@@ -494,6 +502,17 @@
             duration: durationText(Math.max(1, Math.round(current.waitingMs / 1000))),
           }))
         }
+        if (current.status === 'paused') {
+          titleParts.push(tt('pausedNote'))
+          return h(EstimateLine, {
+            status: 'paused',
+            text: Number.isFinite(current.estimatedSeconds) && current.estimatedSeconds > 0
+              ? tt('pausedEstimate', { est: durationText(current.estimatedSeconds) })
+              : tt('paused'),
+            title: titleParts.join('\n'),
+          })
+        }
+
         const title = titleParts.join('\n')
 
         if (Number.isFinite(current.actualMs)) {
