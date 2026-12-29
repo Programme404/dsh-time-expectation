@@ -105,6 +105,9 @@ function mountHostTest(t, options = {}) {
     setEvents: (next) => { events = next },
     pushEvent: (event) => { events = [...events, event] },
     before,
+    emit: (name, payload) => {
+      for (const listener of listeners.get(name) ?? []) listener(payload)
+    },
     preStep: async (messages, turn = 1, signal = new AbortController().signal, step = 1) => {
       const payload = { agent: { id: sessionId, session }, messages, turn, step, signal, modelSelection: { provider: 'demo', model: 'demo-chat' } }
       const list = listeners.get('agent/pre-step') ?? []
@@ -227,6 +230,28 @@ test('records actual time, keeps the cloud prompt cacheable, and reports token/c
   assert.equal(finalState.usage.cacheHitRate, 0.8)
   assert.equal(finalState.usage.medianPromptTokens, 1000)
   assert.equal(finalState.usage.medianOutputTokens, 40)
+})
+
+test('excludes blocking waits for user decisions from actual duration', async (t) => {
+  const host = mountHostTest(t)
+  await host.preStep([humanEvent(1, '需要我确认后继续').data], 1)
+  const agent = { id: 'session-test' }
+  host.emit('agent/paused', { agent, id: 'wait-approval' })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  host.emit('agent/resumed', { agent, id: 'wait-approval' })
+  host.endTurn(1, 'completed')
+
+  const state = await host.state()
+  assert.equal(state.current.status, 'done')
+  assert.ok(state.current.waitingMs >= 20, `waitingMs=${state.current.waitingMs}`)
+  assert.ok(state.current.wallMs >= state.current.waitingMs)
+  assert.equal(state.current.actualMs, state.current.wallMs - state.current.waitingMs)
+  assert.ok(state.current.actualMs < state.current.wallMs)
+
+  const saved = fs.readFileSync(host.sampleFile, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line))
+  assert.equal(saved[0].wallMs, state.current.wallMs)
+  assert.equal(saved[0].waitingMs, state.current.waitingMs)
+  assert.equal(saved[0].actualMs, state.current.actualMs)
 })
 
 test('falls back safely when model estimation fails and never blocks the task', async (t) => {

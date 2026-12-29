@@ -25,6 +25,8 @@ function sample(overrides = {}) {
     at: 1000,
     baseSeconds: 300,
     actualMs: 150000,
+    wallMs: 180000,
+    waitingMs: 30000,
     actualSeconds: 150,
     complexity: 'complex',
     chars: 50,
@@ -49,6 +51,8 @@ test('appends completed samples, deduplicates message ids and reloads JSONL', ()
   const reloaded = createHistoryStore(dir)
   assert.equal(reloaded.records().length, 1)
   assert.equal(reloaded.records()[0].actualSeconds, 150)
+  assert.equal(reloaded.records()[0].wallMs, 180000)
+  assert.equal(reloaded.records()[0].waitingMs, 30000)
   assert.equal(reloaded.trainingRecords().length, 1)
   assert.ok(reloaded.summary().medianRatio > 0)
   fs.rmSync(dir, { recursive: true, force: true })

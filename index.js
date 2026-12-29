@@ -7,6 +7,7 @@ import { FEATURE_VERSION, extractFeatures, shrunkResidualFor } from './lib/featu
 import { createUsageStore, usageEntryFromResult, USAGE_FILE } from './lib/usage.js'
 import { createModelManager } from './lib/model-manager.js'
 import { humanPromptFromMessages, recentConversationContext } from './lib/transcript.js'
+import { beginUserWait, endUserWait, finishTaskTiming } from './lib/timing.js'
 
 export const inject = ['systemPrompt', 'webServer', 'llm']
 
@@ -85,6 +86,8 @@ function publicRecord(record) {
     fallback: record.fallback === true,
     calibration: record.calibration ?? null,
     actualMs: record.actualMs ?? null,
+    wallMs: record.wallMs ?? null,
+    waitingMs: record.waitingMs ?? null,
     outcome: record.outcome ?? null,
     historyRecorded: record.historyRecorded === true,
     estimatorError: record.estimatorError ?? null,
@@ -200,11 +203,14 @@ export function apply(ctx, config = {}) {
         fallback: false,
         calibration: { source: 'pending' },
         features: null,
+        userWaits: null,
         featureVersion: FEATURE_VERSION,
         estimatorError: null,
         createdAt: Date.now(),
         startedAt: null,
         actualMs: null,
+        wallMs: null,
+        waitingMs: null,
         outcome: null,
         historyRecorded: false,
       }
@@ -307,8 +313,11 @@ export function apply(ctx, config = {}) {
       const record = claims.get(session?.id)
       if (!record || record.status === 'done' || record.turn !== event.data?.turn) return
       const endedAt = Date.now()
-      const startedAt = record.startedAt ?? record.createdAt
-      record.actualMs = Math.max(0, endedAt - startedAt)
+      const timing = finishTaskTiming(record, endedAt)
+      record.wallMs = timing.wallMs
+      record.waitingMs = timing.waitingMs
+      record.actualMs = timing.actualMs
+      record.userWaits = null
       record.completedAt = endedAt
       record.outcome = event.data?.reason?.kind ?? 'unknown'
       record.status = 'done'
@@ -327,6 +336,8 @@ export function apply(ctx, config = {}) {
           at: endedAt,
           baseSeconds: record.baseSeconds,
           actualMs: record.actualMs,
+          wallMs: record.wallMs,
+          waitingMs: record.waitingMs,
           actualSeconds,
           complexity: record.complexity,
           chars: record.chars,
@@ -346,6 +357,22 @@ export function apply(ctx, config = {}) {
       }
     }),
     'time-expectation: record completed task duration',
+  )
+
+  ctx.effect(
+    () => ctx.on('agent/paused', ({ agent, id }) => {
+      const record = claims.get(agent?.id)
+      if (record) beginUserWait(record, id)
+    }),
+    'time-expectation: exclude user-decision wait start',
+  )
+
+  ctx.effect(
+    () => ctx.on('agent/resumed', ({ agent, id }) => {
+      const record = claims.get(agent?.id)
+      if (record) endUserWait(record, id)
+    }),
+    'time-expectation: exclude user-decision wait end',
   )
 
   ctx.effect(() => {

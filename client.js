@@ -33,6 +33,7 @@
         'complexity.very_complex': '大型',
         title: '发送后先由模型评估任务复杂度与处理用时，再执行任务；完成时记录实际用时。',
         reasonLabel: '估算依据：{reason}',
+        waitingNote: '实际用时已扣除等待用户决定的时间：{duration}',
         calibrationLabel: '校准方式：{source}',
         'calibration.mlp': '本地浅层网络（{n} 个训练样本）',
         'calibration.median': '历史中位数（{n} 条记录）',
@@ -60,6 +61,7 @@
         'complexity.very_complex': 'Large',
         title: 'After sending, the model assesses task complexity and duration before the task runs; actual time is recorded at completion.',
         reasonLabel: 'Model rationale: {reason}',
+        waitingNote: 'Actual duration excludes time spent waiting for user decisions: {duration}',
         calibrationLabel: 'Calibration: {source}',
         'calibration.mlp': 'local shallow network ({n} training samples)',
         'calibration.median': 'historical median ({n} records)',
@@ -288,6 +290,11 @@
         }
         if (current.status === 'done' && current.outcome !== 'completed') {
           parts.push(tt('ended'))
+        }
+        if (Number.isFinite(current.waitingMs) && current.waitingMs > 0) {
+          titleParts.push(tt('waitingNote', {
+            duration: durationText(Math.max(1, Math.round(current.waitingMs / 1000))),
+          }))
         }
 
         return h(EstimateLine, {
