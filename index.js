@@ -175,6 +175,30 @@ function createRoutes(ctx, claims, history, usageStore, modelManager, turnTiming
   ]
 }
 
+const CLAIMS_REGISTRY = Symbol.for('dsh-time-expectation.claims.v1')
+
+/**
+ * Task records live in the host process, keyed by the resolved data directory.
+ * Reusing them across apply() calls preserves the timing of a running turn when
+ * this plugin is reloaded in place (for example while updating the plugin),
+ * without leaking records into another profile's data directory. A full DSH
+ * restart still starts with a fresh process and therefore a fresh registry.
+ */
+function claimsForDataDir(dataDir) {
+  let registry = globalThis[CLAIMS_REGISTRY]
+  if (!(registry instanceof Map)) {
+    registry = new Map()
+    globalThis[CLAIMS_REGISTRY] = registry
+  }
+  const key = path.resolve(dataDir)
+  let claims = registry.get(key)
+  if (!(claims instanceof Map)) {
+    claims = new Map()
+    registry.set(key, claims)
+  }
+  return claims
+}
+
 export function apply(ctx, config = {}) {
   const configuredDataDir = expandDshHome(config.dataDir)
   const configuredHistoryFile = expandDshHome(config.historyFile)
@@ -198,7 +222,7 @@ export function apply(ctx, config = {}) {
     minNewSamples: config.minNewSamples,
     trainerOptions: config.trainerOptions,
   })
-  const claims = new Map()
+  const claims = claimsForDataDir(dataDir)
 
   function pauseReportService() {
     if (typeof ctx.get !== 'function') return undefined

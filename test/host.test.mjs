@@ -453,6 +453,29 @@ test('expands $DSH_HOME in the configured data directory', async (t) => {
   assert.equal(fs.existsSync(path.join(dshHome, 'time-expectation', SAMPLE_FILE)), true)
 })
 
+test('keeps an in-flight timing record across a same-process plugin reload', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-time-reload-'))
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
+  const first = mountHostTest(t, { dataDir })
+  await first.preStep([humanEvent(1, '插件重载后继续统计本轮用时').data], 1)
+  const before = await first.state()
+  assert.equal(before.current.status, 'estimated')
+
+  const second = mountHostTest(t, { dataDir })
+  const restored = await second.state()
+  assert.equal(restored.current.status, 'estimated')
+  assert.equal(restored.current.turn, 1)
+  assert.equal(restored.current.estimatedSeconds, before.current.estimatedSeconds)
+  assert.ok(Number.isFinite(restored.current.elapsedMs))
+
+  second.endTurn(1, 'completed')
+  const done = await second.state()
+  assert.equal(done.current.status, 'done')
+  assert.equal(done.current.outcome, 'completed')
+  assert.equal(done.current.historyRecorded, true)
+  assert.ok(done.current.actualMs >= before.current.elapsedMs)
+})
+
 test('falls back safely when model estimation fails and never blocks the task', async (t) => {
   const host = mountHostTest(t, { responses: ['not a JSON estimate'] })
   const first = humanEvent(1, '帮我检查这段很长的说明')
