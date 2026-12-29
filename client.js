@@ -21,6 +21,7 @@
       const EMPTY_TURN_TIMINGS = []
       const TASK_TIME_ATTRIBUTE = 'data-time-expectation-task-time'
       const ANNOTATABLE_OUTCOMES = new Set(['completed', 'blocked', 'max-tokens', 'forked'])
+      const SPEED_VALUE_PATTERN = /(\d+(?:\.\d+)?|--)(\s*(?:tok\/s|jetons\/s|ток\/с))/i
 
       const ZH = {
         chars: '{n} 字',
@@ -53,8 +54,6 @@
         taskDurMinutes: '{m}分{s}秒',
         taskDurHours: '{h}小时{m}分{s}秒',
         taskTimeSuffix: '（任务用时{duration}）',
-        turnSpeed: '本轮 {tps} tok/s',
-        turnSpeedTitle: '第 {turn} 轮输出速度：{tokens} 个输出 tokens，解码 {duration}（含推理 tokens）',
       }
 
       const EN = {
@@ -88,8 +87,6 @@
         taskDurMinutes: '{m}m {s}s',
         taskDurHours: '{h}h {m}m {s}s',
         taskTimeSuffix: ' (task time {duration})',
-        turnSpeed: 'This turn {tps} tok/s',
-        turnSpeedTitle: 'Turn {turn} output speed: {tokens} output tokens over {duration} (includes reasoning tokens)',
       }
 
       let translate
@@ -155,74 +152,54 @@
           : String(Math.round(value * 10) / 10)
       }
 
-      function tokenCountText(tokens) {
-        return String(Math.max(0, Math.round(Number(tokens) || 0)))
-          .replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+      function replaceSpeedValue(text, value) {
+        if (typeof text !== 'string') return text
+        return text.replace(SPEED_VALUE_PATTERN, (_, _current, unit) => `${value}${unit}`)
       }
 
-      const turnSpeedBySession = new Map()
-      const turnSpeedListeners = new Set()
-
-      function sameTurnSpeed(left, right) {
-        if (left === right) return true
-        if (!left || !right) return false
-        return left.turn === right.turn
-          && left.outputTokens === right.outputTokens
-          && left.decodeMs === right.decodeMs
-          && left.tps === right.tps
-      }
-
-      function publishTurnSpeed(sessionId, value) {
-        if (typeof sessionId !== 'string' || sessionId === '') return
-        const next = value !== null && typeof value === 'object'
-          && Number.isInteger(value.turn)
-          && Number.isFinite(value.outputTokens)
-          && Number.isFinite(value.decodeMs)
-          && Number.isFinite(value.tps)
-          ? value
-          : null
-        const previous = turnSpeedBySession.get(sessionId) ?? null
-        if (sameTurnSpeed(previous, next)) return
-        if (next === null) turnSpeedBySession.delete(sessionId)
-        else turnSpeedBySession.set(sessionId, next)
-        for (const listener of [...turnSpeedListeners]) {
-          try {
-            listener()
-          } catch {
-            /* one closed dock must not block the others */
+      function patchSpeedTextNodes(element, value) {
+        for (const child of Array.from(element.childNodes ?? [])) {
+          if (child.nodeType === 3) {
+            const next = replaceSpeedValue(child.nodeValue, value)
+            if (next !== child.nodeValue) child.nodeValue = next
+          } else if (child.nodeType === 1) {
+            patchSpeedTextNodes(child, value)
           }
         }
       }
 
-      function useTurnSpeed(sessionId) {
-        const [snapshot, setSnapshot] = useState(() => ({
-          sessionId,
-          value: typeof sessionId === 'string' ? turnSpeedBySession.get(sessionId) ?? null : null,
-        }))
-        useEffect(() => {
-          if (typeof sessionId !== 'string' || sessionId === '') {
-            setSnapshot({ sessionId: null, value: null })
-            return undefined
-          }
-          const update = () => {
-            setSnapshot((previous) => {
-              const value = turnSpeedBySession.get(sessionId) ?? null
-              if (previous.sessionId === sessionId && sameTurnSpeed(previous.value, value)) {
-                return previous
-              }
-              return { sessionId, value }
-            })
-          }
-          turnSpeedListeners.add(update)
-          update()
-          return () => {
-            turnSpeedListeners.delete(update)
-          }
-        }, [sessionId])
-        if (snapshot.sessionId !== sessionId) {
-          return typeof sessionId === 'string' ? turnSpeedBySession.get(sessionId) ?? null : null
+      function patchSpeedLabelAttributes(element, value) {
+        const label = element.getAttribute('aria-label')
+        if (typeof label === 'string') {
+          const next = replaceSpeedValue(label, value)
+          if (next !== label) element.setAttribute('aria-label', next)
         }
-        return snapshot.value
+        for (const child of element.querySelectorAll('[aria-label]')) {
+          patchSpeedLabelAttributes(child, value)
+        }
+      }
+
+      function patchTurnSpeedDisplays(sessionId, value) {
+        if (typeof document === 'undefined') return
+        let dialogOpen = false
+        for (const root of document.querySelectorAll('[data-conversation-session]')) {
+          if (root.getAttribute('data-conversation-session') !== sessionId) continue
+          for (const activity of root.querySelectorAll('[data-composer-stat="activity"]')) {
+            patchSpeedTextNodes(activity, value)
+            patchSpeedLabelAttributes(activity, value)
+            const button = activity.querySelector('button')
+            if (button !== null && button.getAttribute('aria-expanded') === 'true') {
+              dialogOpen = true
+            }
+          }
+        }
+        for (const tooltip of document.querySelectorAll('[role="tooltip"]')) {
+          patchSpeedTextNodes(tooltip, value)
+        }
+        if (!dialogOpen) return
+        for (const details of document.querySelectorAll('[data-session-stats-details]')) {
+          for (const dd of details.querySelectorAll('dd')) patchSpeedTextNodes(dd, value)
+        }
       }
 
       async function requestJson(path) {
@@ -290,46 +267,6 @@
         ])
       }
 
-      function TurnSpeedPill(props) {
-        const sessionId = props.sessionId
-        const speed = useTurnSpeed(sessionId)
-        if (!speed || !Number.isFinite(speed.tps)) return null
-        return h('span', {
-          className: 'dsh-time-expectation-speed',
-          'data-composer-stat': 'activity',
-          title: tt('turnSpeedTitle', {
-            turn: speed.turn,
-            tokens: tokenCountText(speed.outputTokens),
-            duration: durationText(Math.max(1, Math.round(speed.decodeMs / 1000))),
-          }),
-        }, h('span', { className: 'dsh-time-expectation-speed__pill' }, [
-          h('svg', {
-            key: 'icon',
-            className: 'dsh-time-expectation-speed__icon',
-            viewBox: '0 0 24 24',
-            fill: 'none',
-            'aria-hidden': true,
-          },
-          h('path', {
-            d: 'M4.5 16.5a8 8 0 0 1 15 0',
-            stroke: 'currentColor',
-            strokeWidth: 1.8,
-            strokeLinecap: 'round',
-          }),
-          h('path', {
-            d: 'M12 14.5l3.6-4.2',
-            stroke: 'currentColor',
-            strokeWidth: 1.8,
-            strokeLinecap: 'round',
-          }),
-          h('circle', { cx: 12, cy: 14.5, r: 1.4, fill: 'currentColor' })),
-          h('span', {
-            key: 'text',
-            className: 'dsh-time-expectation-speed__text',
-          }, tt('turnSpeed', { tps: tokensPerSecondText(speed.tps) })),
-        ]))
-      }
-
       function TurnEstimateDock(props) {
         const sessionId = props.sessionId
         const running = props.useSession((session) => session?.running) ?? false
@@ -345,6 +282,12 @@
         const activeTurnTimings = timingData.sessionId === sessionId
           ? timingData.records
           : EMPTY_TURN_TIMINGS
+        const turnSpeed = snapshot?.turnSpeed ?? null
+        const turnSpeedValue = turnSpeed !== null
+          && typeof turnSpeed === 'object'
+          && Number.isFinite(turnSpeed.tps)
+          ? tokensPerSecondText(turnSpeed.tps)
+          : '--'
 
         useEffect(() => {
           if (!sessionId) return undefined
@@ -354,10 +297,7 @@
           const load = async () => {
             try {
               const data = await requestJson(statePath(sessionId))
-              if (!cancelled) {
-                publishTurnSpeed(sessionId, data?.turnSpeed)
-                setSnapshot(data)
-              }
+              if (!cancelled) setSnapshot(data)
             } catch {
               /* keep the last rendered estimate; a transient poll failure must not flicker the row */
             }
@@ -473,6 +413,34 @@
           }
         }, [sessionId, activeTurnTimings])
 
+        useEffect(() => {
+          if (!sessionId || typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
+            return undefined
+          }
+          const scan = () => patchTurnSpeedDisplays(sessionId, turnSpeedValue)
+          let pending
+          const schedule = () => {
+            if (pending !== undefined) return
+            pending = setTimeout(() => {
+              pending = undefined
+              scan()
+            }, 80)
+          }
+          scan()
+          const observer = new MutationObserver(schedule)
+          if (document.body) {
+            observer.observe(document.body, {
+              childList: true,
+              subtree: true,
+              characterData: true,
+            })
+          }
+          return () => {
+            observer.disconnect()
+            if (pending !== undefined) clearTimeout(pending)
+          }
+        }, [sessionId, turnSpeedValue])
+
         if (!sessionId) return null
         // While composing the next prompt, the input row shows only its
         // character count. The last completed estimate returns once the
@@ -568,36 +536,6 @@
       }
 
       const CSS = `
-.dsh-time-expectation-speed {
-  display: inline-flex;
-  min-width: 0;
-  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
-  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
-}
-.dsh-time-expectation-speed__pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  box-sizing: border-box;
-  max-width: 100%;
-  padding: 1px 8px;
-  border-radius: var(--dsw-radius-sm);
-  color: var(--dsw-alias-label-tertiary, #8a94a3);
-  font: inherit;
-  font-variant-numeric: tabular-nums;
-  line-height: inherit;
-  white-space: nowrap;
-}
-.dsh-time-expectation-speed__icon {
-  width: 14px;
-  height: 14px;
-  flex: none;
-}
-.dsh-time-expectation-speed__text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .dsh-time-expectation-chars {
   color: var(--dsw-alias-label-secondary, #5f6b7a);
   font-size: 12px;
@@ -710,17 +648,6 @@
           'time-expectation: estimate display',
         )
 
-        // The built-in "activity" entry reports a whole-Session average. A lower
-        // priority shadows that cell with the current-turn speed only.
-        ctx.effect(
-          () => slots.inject('conversation.composer.dock', () => slots.register({
-            name: 'conversation.composer.dock',
-            id: 'activity',
-            order: 0,
-            priority: -1,
-          }, TurnSpeedPill)),
-          'time-expectation: current turn speed pill',
-        )
       }
 
       return {

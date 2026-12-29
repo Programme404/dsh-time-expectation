@@ -7,6 +7,208 @@ import vm from 'node:vm'
 
 const sourcePath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'client.js')
 
+class FakeText {
+  constructor(value) {
+    this.nodeType = 3
+    this.nodeValue = String(value)
+    this.parentNode = null
+  }
+}
+
+function parseSelector(selector) {
+  let rest = selector.trim()
+  let tag = null
+  const tagMatch = /^([a-zA-Z][\w-]*)/.exec(rest)
+  if (tagMatch) {
+    tag = tagMatch[1].toUpperCase()
+    rest = rest.slice(tagMatch[0].length)
+  }
+  const attrs = []
+  const attrPattern = /\[([\w-]+)(?:="([^"]*)")?\]/g
+  let consumed = 0
+  let match
+  while ((match = attrPattern.exec(rest)) !== null) {
+    attrs.push({ name: match[1], value: match[2] ?? null })
+    consumed += match[0].length
+  }
+  if (consumed !== rest.length) return null
+  return { tag, attrs }
+}
+
+function matches(element, parsed) {
+  if (parsed === null) return false
+  if (parsed.tag !== null && element.tagName !== parsed.tag) return false
+  for (const attr of parsed.attrs) {
+    if (!element.hasAttribute(attr.name)) return false
+    if (attr.value !== null && element.getAttribute(attr.name) !== attr.value) return false
+  }
+  return true
+}
+
+class FakeElement {
+  constructor(tagName) {
+    this.nodeType = 1
+    this.tagName = tagName.toUpperCase()
+    this.childNodes = []
+    this.attributes = new Map()
+    this.parentNode = null
+    this.dataset = {}
+  }
+
+  appendChild(node) {
+    node.parentNode = this
+    this.childNodes.push(node)
+    return node
+  }
+
+  get children() {
+    return this.childNodes.filter((node) => node.nodeType === 1)
+  }
+
+  get firstElementChild() {
+    return this.children[0] ?? null
+  }
+
+  get textContent() {
+    return this.childNodes
+      .map((node) => node.nodeType === 3 ? node.nodeValue : node.textContent)
+      .join('')
+  }
+
+  set textContent(value) {
+    this.childNodes = []
+    if (value !== '') this.appendChild(new FakeText(value))
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value))
+  }
+
+  getAttribute(name) {
+    const value = this.attributes.get(name)
+    return value === undefined ? null : value
+  }
+
+  hasAttribute(name) {
+    return this.attributes.has(name)
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name)
+  }
+
+  remove() {
+    if (this.parentNode === null) return
+    const index = this.parentNode.childNodes.indexOf(this)
+    if (index >= 0) this.parentNode.childNodes.splice(index, 1)
+    this.parentNode = null
+  }
+
+  querySelectorAll(selector) {
+    const parsed = parseSelector(selector)
+    const found = []
+    const walk = (element) => {
+      for (const child of element.children) {
+        if (matches(child, parsed)) found.push(child)
+        walk(child)
+      }
+    }
+    walk(this)
+    return found
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null
+  }
+}
+
+function createDom() {
+  const head = new FakeElement('head')
+  const body = new FakeElement('body')
+  const document = {
+    head,
+    body,
+    documentElement: { lang: 'zh-CN' },
+    createElement(tagName) {
+      return new FakeElement(tagName)
+    },
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null
+    },
+    querySelectorAll(selector) {
+      return [...head.querySelectorAll(selector), ...body.querySelectorAll(selector)]
+    },
+  }
+  return document
+}
+
+function createMutationObserver() {
+  const observers = new Set()
+  class MutationObserver {
+    constructor(callback) {
+      this.callback = callback
+      this.active = false
+      observers.add(this)
+    }
+
+    observe() {
+      this.active = true
+    }
+
+    disconnect() {
+      this.active = false
+      observers.delete(this)
+    }
+  }
+  return {
+    MutationObserver,
+    trigger() {
+      for (const observer of [...observers]) {
+        if (observer.active) observer.callback([])
+      }
+    },
+  }
+}
+
+function createActivityDom(document) {
+  const root = new FakeElement('div')
+  root.setAttribute('data-conversation-session', 'session-test')
+  const anchor = new FakeElement('span')
+  anchor.setAttribute('data-composer-stat', 'activity')
+  const button = new FakeElement('button')
+  button.setAttribute('aria-label', '9 轮 60 步 · 29 tok/s')
+  button.setAttribute('aria-expanded', 'true')
+  const label = new FakeElement('span')
+  const counts = new FakeText('9 轮 60 步')
+  const separator = new FakeElement('span')
+  separator.setAttribute('aria-hidden', 'true')
+  separator.appendChild(new FakeText('·'))
+  const speed = new FakeText('29 tok/s')
+  label.appendChild(counts)
+  label.appendChild(separator)
+  label.appendChild(speed)
+  button.appendChild(label)
+  anchor.appendChild(button)
+  root.appendChild(anchor)
+  document.body.appendChild(root)
+
+  const details = new FakeElement('dl')
+  details.setAttribute('data-session-stats-details', '')
+  const dd = new FakeElement('dd')
+  const dialogSpeed = new FakeText('29 tok/s')
+  dd.appendChild(dialogSpeed)
+  details.appendChild(dd)
+  document.body.appendChild(details)
+
+  const tooltip = new FakeElement('span')
+  tooltip.setAttribute('role', 'tooltip')
+  const tooltipText = new FakeText('9 轮 60 步 · 29 tok/s')
+  tooltip.appendChild(tooltipText)
+  document.body.appendChild(tooltip)
+
+  return { anchor, button, counts, speed, dialogSpeed, details, tooltip, tooltipText }
+}
+
 function createReactHarness() {
   let current = null
 
@@ -55,7 +257,6 @@ function createReactHarness() {
     const hooks = []
     let cursor = 0
     let pending = []
-    let tree = null
     let mounted = true
     let scheduled = false
     let error = null
@@ -65,7 +266,6 @@ function createReactHarness() {
       get cursor() { return cursor },
       set cursor(value) { cursor = value },
       get pending() { return pending },
-      get tree() { return tree },
       get error() { return error },
       schedule,
       unmount,
@@ -77,7 +277,7 @@ function createReactHarness() {
       pending = []
       current = renderer
       try {
-        tree = Component(props)
+        Component(props)
       } catch (failure) {
         error = failure
         throw failure
@@ -123,11 +323,30 @@ function createReactHarness() {
   return { React, createRenderer }
 }
 
-function textOf(node) {
-  if (typeof node === 'string') return node
-  if (Array.isArray(node)) return node.map(textOf).join('')
-  if (node && typeof node === 'object') return textOf(node.props?.children)
-  return ''
+function createStateFetch(turnSpeed) {
+  let stateCalls = 0
+  const fetch = async (url) => {
+    if (url.startsWith('api/time-expectation/state')) {
+      stateCalls += 1
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          current: null,
+          turnSpeed,
+          history: {},
+          model: {},
+          usage: {},
+        }),
+      }
+    }
+    if (url.startsWith('api/time-expectation/turn-timings')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, turnTimings: [] }) }
+    }
+    throw new Error(`unexpected fetch: ${url}`)
+  }
+  return { fetch, stateCalls: () => stateCalls }
 }
 
 async function waitFor(renderer, predicate, label, timeout = 1000) {
@@ -140,11 +359,13 @@ async function waitFor(renderer, predicate, label, timeout = 1000) {
   }
 }
 
-function loadClient(fetch) {
+function loadClient(fetch, document, MutationObserver) {
   let definition
   const window = { __ModuleLoader__: { load(loaded) { definition = loaded } } }
   const context = {
     window,
+    document,
+    MutationObserver,
     fetch,
     setTimeout,
     clearTimeout,
@@ -181,60 +402,76 @@ function loadClient(fetch) {
   return { components, registrations, react }
 }
 
-test('shadows the activity pill and renders current-turn speed from the state poll', async () => {
-  let stateCalls = 0
-  const fetch = async (url) => {
-    if (url.startsWith('api/time-expectation/state')) {
-      stateCalls += 1
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          ok: true,
-          current: null,
-          turnSpeed: {
-            turn: 3,
-            outputTokens: 2618,
-            decodeMs: 9040,
-            tps: 289.6,
-          },
-          history: {},
-          model: {},
-          usage: {},
-        }),
-      }
-    }
-    if (url.startsWith('api/time-expectation/turn-timings')) {
-      return { ok: true, status: 200, json: async () => ({ ok: true, turnTimings: [] }) }
-    }
-    throw new Error(`unexpected fetch: ${url}`)
-  }
+test('keeps activity counts and replaces only its speed with the current-turn value', async () => {
+  const document = createDom()
+  const activity = createActivityDom(document)
+  const mutations = createMutationObserver()
+  const state = createStateFetch({
+    turn: 3,
+    outputTokens: 31054,
+    decodeMs: 116890,
+    tps: 265.67,
+  })
 
-  const { components, registrations, react } = loadClient(fetch)
-  const activity = registrations.find((entry) => entry.options.id === 'activity')
-  assert.ok(activity, 'current-turn speed registration is missing')
-  assert.equal(activity.options.priority, -1)
-  assert.equal(activity.options.order, 0)
+  const { components, registrations, react } = loadClient(state.fetch, document, mutations.MutationObserver)
+  assert.equal(registrations.some((entry) => entry.options.id === 'activity'), false)
+  const Dock = components.get('time-expectation-estimate')
+  assert.ok(Dock)
 
-  const SpeedPill = components.get('activity')
-  const EstimateDock = components.get('time-expectation-estimate')
-  assert.ok(SpeedPill)
-  assert.ok(EstimateDock)
-
-  const speed = react.createRenderer(SpeedPill, { sessionId: 'session-test' })
-  const dock = react.createRenderer(EstimateDock, {
+  const dock = react.createRenderer(Dock, {
     sessionId: 'session-test',
     useSession: (selector) => selector({ running: false }),
     useInput: (selector) => selector({ draft: '' }),
   })
 
-  await waitFor(speed, () => speed.tree !== null, 'speed pill data')
-  assert.equal(textOf(speed.tree), '本轮 290 tok/s')
-  assert.match(speed.tree.props.title, /第 3 轮输出速度/)
-  assert.match(speed.tree.props.title, /2,618 个输出 tokens/)
-  assert.match(speed.tree.props.title, /9 秒/)
-  assert.ok(stateCalls >= 1)
+  await waitFor(
+    dock,
+    () => activity.speed.nodeValue === '266 tok/s'
+      && activity.button.getAttribute('aria-label') === '9 轮 60 步 · 266 tok/s',
+    'current-turn speed annotation',
+  )
+  assert.ok(state.stateCalls() >= 1)
+  assert.equal(activity.counts.nodeValue, '9 轮 60 步')
+  assert.equal(activity.dialogSpeed.nodeValue, '266 tok/s')
+  assert.equal(activity.tooltipText.nodeValue, '9 轮 60 步 · 266 tok/s')
+
+  activity.speed.nodeValue = '29 tok/s'
+  activity.button.setAttribute('aria-label', '9 轮 60 步 · 29 tok/s')
+  activity.dialogSpeed.nodeValue = '29 tok/s'
+  activity.tooltipText.nodeValue = '9 轮 60 步 · 29 tok/s'
+  mutations.trigger()
+  await waitFor(dock, () => activity.speed.nodeValue === '266 tok/s', 'speed annotation restore')
+  assert.equal(activity.counts.nodeValue, '9 轮 60 步')
+  assert.equal(activity.button.getAttribute('aria-label'), '9 轮 60 步 · 266 tok/s')
+  assert.equal(activity.dialogSpeed.nodeValue, '266 tok/s')
+  assert.equal(activity.tooltipText.nodeValue, '9 轮 60 步 · 266 tok/s')
 
   dock.unmount()
-  speed.unmount()
+})
+
+test('shows a placeholder speed before the current turn has steps', async () => {
+  const document = createDom()
+  const activity = createActivityDom(document)
+  const mutations = createMutationObserver()
+  const state = createStateFetch(null)
+
+  const { components, react } = loadClient(state.fetch, document, mutations.MutationObserver)
+  const Dock = components.get('time-expectation-estimate')
+  const dock = react.createRenderer(Dock, {
+    sessionId: 'session-test',
+    useSession: (selector) => selector({ running: false }),
+    useInput: (selector) => selector({ draft: '' }),
+  })
+
+  await waitFor(dock, () => state.stateCalls() >= 1, 'state poll')
+  await waitFor(
+    dock,
+    () => activity.speed.nodeValue === '-- tok/s'
+      && activity.button.getAttribute('aria-label') === '9 轮 60 步 · -- tok/s',
+    'placeholder speed',
+  )
+  assert.equal(activity.counts.nodeValue, '9 轮 60 步')
+  assert.equal(activity.dialogSpeed.nodeValue, '-- tok/s')
+
+  dock.unmount()
 })
