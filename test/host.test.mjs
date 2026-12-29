@@ -94,6 +94,13 @@ function mountHostTest(t, options = {}) {
     assert.equal(response.status, 200)
     return response.body
   }
+  const turnTimings = async () => {
+    const response = await callRoute(routes.get('/api/time-expectation/turn-timings'), {
+      url: `/api/time-expectation/turn-timings?sessionId=${sessionId}`,
+    })
+    assert.equal(response.status, 200)
+    return response.body.turnTimings
+  }
 
   return {
     ctx,
@@ -101,12 +108,16 @@ function mountHostTest(t, options = {}) {
     routes,
     sampleFile,
     state,
+    turnTimings,
     contextText: () => contextDefinition.text({ session }),
     setEvents: (next) => { events = next },
     pushEvent: (event) => { events = [...events, event] },
     before,
     emit: (name, payload) => {
       for (const listener of listeners.get(name) ?? []) listener(payload)
+    },
+    sessionEvent: (event) => {
+      for (const listener of listeners.get('session/event') ?? []) listener(session, event)
     },
     preStep: async (messages, turn = 1, signal = new AbortController().signal, step = 1) => {
       const payload = { agent: { id: sessionId, session }, messages, turn, step, signal, modelSelection: { provider: 'demo', model: 'demo-chat' } }
@@ -118,8 +129,8 @@ function mountHostTest(t, options = {}) {
       }
       return next()
     },
-    endTurn: (turn = 1, kind = 'completed') => {
-      const event = { type: 'turn/end', seq: 999, time: Date.now(), data: { turn, reason: { kind } } }
+    endTurn: (turn = 1, kind = 'completed', time = Date.now()) => {
+      const event = { type: 'turn/end', seq: 999, time, data: { turn, reason: { kind } } }
       for (const listener of listeners.get('session/event') ?? []) listener(session, event)
     },
   }
@@ -252,6 +263,67 @@ test('excludes blocking waits for user decisions from actual duration', async (t
   assert.equal(saved[0].wallMs, state.current.wallMs)
   assert.equal(saved[0].waitingMs, state.current.waitingMs)
   assert.equal(saved[0].actualMs, state.current.actualMs)
+
+  const timings = await host.turnTimings()
+  assert.equal(timings.length, 1)
+  assert.equal(timings[0].turn, 1)
+  assert.equal(timings[0].actualMs, timings[0].wallMs - timings[0].waitingMs)
+  assert.equal(timings[0].waitingMs, state.current.waitingMs)
+  assert.equal(timings[0].outcome, 'completed')
+})
+
+test('excludes network retry backoff waits from the task duration', async (t) => {
+  const host = mountHostTest(t)
+  await host.preStep([humanEvent(1, '模型请求遇到网络错误后重试').data], 1)
+  const started = Date.now()
+  host.sessionEvent({
+    type: 'llm/retry',
+    time: started,
+    data: {
+      retryId: 'retry-chain',
+      turn: 1,
+      step: 1,
+      provider: 'demo',
+      mode: 'normal',
+      policyKey: 'policy',
+      retry: 1,
+      maxRetries: 3,
+      delayMs: 50,
+      failure: { code: 'NETWORK', message: 'socket reset' },
+    },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  host.sessionEvent({
+    type: 'llm/retry-started',
+    time: started + 25,
+    data: { retryId: 'retry-chain', turn: 1, step: 1, retry: 1 },
+  })
+  host.endTurn(1, 'completed')
+
+  const state = await host.state()
+  assert.ok(state.current.waitingMs >= 20, `waitingMs=${state.current.waitingMs}`)
+  assert.ok(state.current.waitingMs <= state.current.wallMs)
+  assert.equal(state.current.actualMs, state.current.wallMs - state.current.waitingMs)
+
+  const timings = await host.turnTimings()
+  assert.equal(timings.length, 1)
+  assert.equal(timings[0].waitingMs, state.current.waitingMs)
+  assert.equal(timings[0].actualMs, timings[0].wallMs - timings[0].waitingMs)
+})
+
+test('does not persist completion annotations for turns without waits or with stopped endings', async (t) => {
+  const host = mountHostTest(t)
+  await host.preStep([humanEvent(1, '没有等待的普通任务').data], 1)
+  host.endTurn(1, 'completed')
+  assert.deepEqual(await host.turnTimings(), [])
+
+  await host.preStep([humanEvent(2, '等待后中途停止的任务').data], 2)
+  const agent = { id: 'session-test' }
+  host.emit('agent/paused', { agent, id: 'wait-stop' })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  host.emit('agent/resumed', { agent, id: 'wait-stop' })
+  host.endTurn(2, 'aborted')
+  assert.deepEqual(await host.turnTimings(), [])
 })
 
 test('falls back safely when model estimation fails and never blocks the task', async (t) => {
@@ -294,11 +366,19 @@ test('exposes only loopback GET state and validates the session id', async (t) =
   assert.deepEqual(inject, ['systemPrompt', 'webServer', 'llm'])
   const host = mountHostTest(t)
   const state = host.routes.get('/api/time-expectation/state')
+  const timings = host.routes.get('/api/time-expectation/turn-timings')
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test' })).status, 200)
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', remoteAddress: '192.168.1.4' })).status, 403)
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', origin: 'https://evil.example' })).status, 403)
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', method: 'POST' })).status, 405)
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=' })).status, 400)
+  assert.deepEqual(
+    (await callRoute(timings, { url: '/api/time-expectation/turn-timings?sessionId=session-test' })).body.turnTimings,
+    [],
+  )
+  assert.equal((await callRoute(timings, { url: '/api/time-expectation/turn-timings?sessionId=session-test', remoteAddress: '192.168.1.4' })).status, 403)
+  assert.equal((await callRoute(timings, { url: '/api/time-expectation/turn-timings?sessionId=session-test', method: 'POST' })).status, 405)
+  assert.equal((await callRoute(timings, { url: '/api/time-expectation/turn-timings?sessionId=' })).status, 400)
 })
 
 test('uses a locally trained calibration model when one has passed validation', async (t) => {

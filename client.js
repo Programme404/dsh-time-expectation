@@ -18,6 +18,9 @@
       const { useEffect, useState } = React
 
       const NS = 'dsh-time-expectation'
+      const EMPTY_TURN_TIMINGS = []
+      const TASK_TIME_ATTRIBUTE = 'data-time-expectation-task-time'
+      const ANNOTATABLE_OUTCOMES = new Set(['completed', 'blocked', 'max-tokens', 'forked'])
 
       const ZH = {
         chars: '{n} 字',
@@ -33,7 +36,8 @@
         'complexity.very_complex': '大型',
         title: '发送后先由模型评估任务复杂度与处理用时，再执行任务；完成时记录实际用时。',
         reasonLabel: '估算依据：{reason}',
-        waitingNote: '实际用时已扣除等待用户决定的时间：{duration}',
+        waitingNote: '实际用时已扣除等待用户决定和网络重试的时间：{duration}',
+        complexityNote: '任务复杂度：{value}',
         calibrationLabel: '校准方式：{source}',
         'calibration.mlp': '本地浅层网络（{n} 个训练样本）',
         'calibration.median': '历史中位数（{n} 条记录）',
@@ -45,6 +49,10 @@
         durMinutesSeconds: '{m} 分 {s} 秒',
         durHours: '{n} 小时',
         durHoursMinutes: '{h} 小时 {m} 分钟',
+        taskDurSeconds: '{s}秒',
+        taskDurMinutes: '{m}分{s}秒',
+        taskDurHours: '{h}小时{m}分{s}秒',
+        taskTimeSuffix: '（任务用时{duration}）',
       }
 
       const EN = {
@@ -61,7 +69,8 @@
         'complexity.very_complex': 'Large',
         title: 'After sending, the model assesses task complexity and duration before the task runs; actual time is recorded at completion.',
         reasonLabel: 'Model rationale: {reason}',
-        waitingNote: 'Actual duration excludes time spent waiting for user decisions: {duration}',
+        waitingNote: 'Actual duration excludes time spent waiting for user decisions and network retries: {duration}',
+        complexityNote: 'Task complexity: {value}',
         calibrationLabel: 'Calibration: {source}',
         'calibration.mlp': 'local shallow network ({n} training samples)',
         'calibration.median': 'historical median ({n} records)',
@@ -73,6 +82,10 @@
         durMinutesSeconds: '{m}m {s}s',
         durHours: '{n}h',
         durHoursMinutes: '{h}h {m}m',
+        taskDurSeconds: '{s}s',
+        taskDurMinutes: '{m}m {s}s',
+        taskDurHours: '{h}h {m}m {s}s',
+        taskTimeSuffix: ' (task time {duration})',
       }
 
       let translate
@@ -121,6 +134,16 @@
           : tt('durHoursMinutes', { h: hours, m: minutes })
       }
 
+      function taskDurationText(ms) {
+        const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000))
+        const hours = Math.floor(total / 3600)
+        const minutes = Math.floor((total % 3600) / 60)
+        const seconds = total % 60
+        if (hours > 0) return tt('taskDurHours', { h: hours, m: minutes, s: seconds })
+        if (total >= 60) return tt('taskDurMinutes', { m: minutes, s: seconds })
+        return tt('taskDurSeconds', { s: seconds })
+      }
+
       async function requestJson(path) {
         const response = await fetch(path)
         let data
@@ -139,6 +162,10 @@
 
       function statePath(sessionId) {
         return `api/time-expectation/state?sessionId=${encodeURIComponent(sessionId)}`
+      }
+
+      function turnTimingsPath(sessionId) {
+        return `api/time-expectation/turn-timings?sessionId=${encodeURIComponent(sessionId)}`
       }
 
       function ClockIcon() {
@@ -188,8 +215,15 @@
         const draft = props.useInput((state) => state.draft)
         const hasDraft = typeof draft === 'string' && draft.trim() !== ''
         const [snapshot, setSnapshot] = useState(null)
+        const [timingData, setTimingData] = useState({ sessionId: null, records: EMPTY_TURN_TIMINGS })
         const currentStatus = snapshot?.current?.status
         const needsCompletion = currentStatus !== undefined && currentStatus !== 'done'
+        const completedTurn = snapshot?.current?.status === 'done'
+          ? snapshot.current.turn
+          : null
+        const activeTurnTimings = timingData.sessionId === sessionId
+          ? timingData.records
+          : EMPTY_TURN_TIMINGS
 
         useEffect(() => {
           if (!sessionId) return undefined
@@ -218,6 +252,103 @@
           }
         }, [sessionId, running, needsCompletion])
 
+        useEffect(() => {
+          if (!sessionId) return undefined
+          let cancelled = false
+          let delayed
+          const load = async () => {
+            try {
+              const data = await requestJson(turnTimingsPath(sessionId))
+              if (cancelled) return
+              setTimingData({
+                sessionId,
+                records: Array.isArray(data?.turnTimings) ? data.turnTimings : EMPTY_TURN_TIMINGS,
+              })
+            } catch {
+              /* a missing annotation is preferable to a flickering completion row */
+            }
+          }
+          void load()
+          if (completedTurn !== null && completedTurn !== undefined) {
+            // turn/end writes this record while the UI is settling its final node.
+            delayed = setTimeout(() => { void load() }, 250)
+          }
+          return () => {
+            cancelled = true
+            if (delayed !== undefined) clearTimeout(delayed)
+          }
+        }, [sessionId, completedTurn])
+
+        useEffect(() => {
+          if (!sessionId || typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
+            return undefined
+          }
+          const byTurn = new Map()
+          for (const record of activeTurnTimings) {
+            if (record === null || typeof record !== 'object') continue
+            if (!Number.isFinite(record.waitingMs) || record.waitingMs <= 0) continue
+            if (!Number.isFinite(record.actualMs) || record.actualMs < 0) continue
+            if (!ANNOTATABLE_OUTCOMES.has(record.outcome)) continue
+            byTurn.set(String(record.turn), record)
+          }
+
+          const roots = () => {
+            const matches = []
+            for (const root of document.querySelectorAll('[data-conversation-session]')) {
+              if (root.getAttribute('data-conversation-session') === sessionId) matches.push(root)
+            }
+            return matches
+          }
+          const scan = () => {
+            for (const root of roots()) {
+              for (const button of root.querySelectorAll('[data-turn-process]')) {
+                let label = button.firstElementChild
+                if (!label || label.tagName !== 'SPAN') {
+                  label = Array.from(button.children).find((child) => child.tagName === 'SPAN') ?? null
+                }
+                if (!label) continue
+                const record = byTurn.get(button.getAttribute('data-turn-process'))
+                if (!record) {
+                  if (label.hasAttribute(TASK_TIME_ATTRIBUTE)) label.removeAttribute(TASK_TIME_ATTRIBUTE)
+                  continue
+                }
+                const suffix = tt('taskTimeSuffix', {
+                  duration: taskDurationText(record.actualMs),
+                })
+                if (label.getAttribute(TASK_TIME_ATTRIBUTE) !== suffix) {
+                  label.setAttribute(TASK_TIME_ATTRIBUTE, suffix)
+                }
+              }
+            }
+          }
+          let pending
+          const schedule = () => {
+            if (pending !== undefined) return
+            pending = setTimeout(() => {
+              pending = undefined
+              scan()
+            }, 80)
+          }
+          scan()
+          const observer = new MutationObserver(schedule)
+          if (document.body) {
+            observer.observe(document.body, {
+              childList: true,
+              subtree: true,
+              characterData: true,
+            })
+          }
+          return () => {
+            observer.disconnect()
+            if (pending !== undefined) clearTimeout(pending)
+            for (const root of roots()) {
+              for (const label of root.querySelectorAll(`[${TASK_TIME_ATTRIBUTE}]`)) {
+                label.removeAttribute(TASK_TIME_ATTRIBUTE)
+              }
+            }
+          }
+        }, [sessionId, activeTurnTimings])
+
         if (!sessionId) return null
         // While composing the next prompt, the input row shows only its
         // character count. The last completed estimate returns once the
@@ -236,6 +367,9 @@
         const titleParts = [tt('title')]
         if (typeof current.reason === 'string' && current.reason !== '') {
           titleParts.push(tt('reasonLabel', { reason: current.reason }))
+        }
+        if (typeof current.complexity === 'string') {
+          titleParts.push(tt('complexityNote', { value: tt(`complexity.${current.complexity}`) }))
         }
         const calibration = current.calibration
         if (calibration && typeof calibration === 'object') {
@@ -263,7 +397,26 @@
             output: usage.medianOutputTokens ?? 0,
           }))
         }
+        if (Number.isFinite(current.waitingMs) && current.waitingMs > 0) {
+          titleParts.push(tt('waitingNote', {
+            duration: durationText(Math.max(1, Math.round(current.waitingMs / 1000))),
+          }))
+        }
         const title = titleParts.join('\n')
+
+        if (Number.isFinite(current.actualMs)) {
+          const actualParts = [
+            tt('actual', { duration: durationText(Math.max(1, Math.round(current.actualMs / 1000))) }),
+          ]
+          if (current.status === 'done' && current.outcome !== 'completed') {
+            actualParts.push(tt('ended'))
+          }
+          return h(EstimateLine, {
+            status: 'done',
+            text: actualParts.join(' · '),
+            title,
+          })
+        }
 
         if (current.estimatedSeconds === null) {
           return h(EstimateLine, {
@@ -281,20 +434,6 @@
           parts.push(tt('fallbackEstimate', { est: durationText(current.estimatedSeconds) }))
         } else {
           parts.push(tt('estimated', { est: durationText(current.estimatedSeconds) }))
-          if (typeof current.complexity === 'string') {
-            parts.push(tt(`complexity.${current.complexity}`))
-          }
-        }
-        if (Number.isFinite(current.actualMs)) {
-          parts.push(tt('actual', { duration: durationText(Math.max(1, Math.round(current.actualMs / 1000))) }))
-        }
-        if (current.status === 'done' && current.outcome !== 'completed') {
-          parts.push(tt('ended'))
-        }
-        if (Number.isFinite(current.waitingMs) && current.waitingMs > 0) {
-          titleParts.push(tt('waitingNote', {
-            duration: durationText(Math.max(1, Math.round(current.waitingMs / 1000))),
-          }))
         }
 
         return h(EstimateLine, {
@@ -337,6 +476,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+[data-time-expectation-task-time]::after {
+  content: attr(data-time-expectation-task-time);
+  font-variant-numeric: tabular-nums;
 }
 @keyframes dsh-time-expectation-pulse {
   0%, 100% { opacity: 0.45; }

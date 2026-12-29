@@ -7,7 +7,13 @@ import { FEATURE_VERSION, extractFeatures, shrunkResidualFor } from './lib/featu
 import { createUsageStore, usageEntryFromResult, USAGE_FILE } from './lib/usage.js'
 import { createModelManager } from './lib/model-manager.js'
 import { humanPromptFromMessages, recentConversationContext } from './lib/transcript.js'
-import { beginUserWait, endUserWait, finishTaskTiming } from './lib/timing.js'
+import { createTurnTimingStore } from './lib/turn-timings.js'
+import {
+  beginBlockingWait,
+  endBlockingWait,
+  finishTaskTiming,
+  networkRetryWaitId,
+} from './lib/timing.js'
 
 export const inject = ['systemPrompt', 'webServer', 'llm']
 
@@ -104,10 +110,10 @@ function statePayload(claims, history, usageStore, modelManager, sessionId) {
   }
 }
 
-function createRoutes(ctx, claims, history, usageStore, modelManager) {
-  return [{
+function createSessionReadRoute(ctx, routePath, payload) {
+  return {
     kind: 'exact',
-    path: `${ROUTE_PREFIX}/state`,
+    path: routePath,
     handler: async (req, res) => {
       if (!isLoopbackRequest(req)) {
         sendJson(res, 403, { ok: false, error: 'forbidden', message: 'only loopback same-origin requests are accepted' })
@@ -123,13 +129,28 @@ function createRoutes(ctx, claims, history, usageStore, modelManager) {
           sendJson(res, 400, { ok: false, error: 'INVALID_SESSION', message: 'invalid sessionId' })
           return
         }
-        sendJson(res, 200, statePayload(claims, history, usageStore, modelManager, sessionId))
+        sendJson(res, 200, payload(sessionId))
       } catch (error) {
-        ctx.logger?.warn?.(`time-expectation state route failed: ${error?.stack ?? error}`)
+        ctx.logger?.warn?.(`time-expectation read route failed: ${error?.stack ?? error}`)
         sendJson(res, 500, { ok: false, error: 'INTERNAL', message: String(error?.message ?? error) })
       }
     },
-  }]
+  }
+}
+
+function createRoutes(ctx, claims, history, usageStore, modelManager, turnTimings) {
+  return [
+    createSessionReadRoute(
+      ctx,
+      `${ROUTE_PREFIX}/state`,
+      (sessionId) => statePayload(claims, history, usageStore, modelManager, sessionId),
+    ),
+    createSessionReadRoute(
+      ctx,
+      `${ROUTE_PREFIX}/turn-timings`,
+      (sessionId) => ({ ok: true, turnTimings: turnTimings.forSession(sessionId) }),
+    ),
+  ]
 }
 
 export function apply(ctx, config = {}) {
@@ -143,6 +164,7 @@ export function apply(ctx, config = {}) {
     : ESTIMATE_TIMEOUT_MS
   const history = createHistoryStore(dataDir)
   const usageStore = createUsageStore(path.join(dataDir, USAGE_FILE))
+  const turnTimings = createTurnTimingStore(dataDir)
   const modelManager = createModelManager({
     dataDir,
     logger: ctx.logger,
@@ -203,7 +225,7 @@ export function apply(ctx, config = {}) {
         fallback: false,
         calibration: { source: 'pending' },
         features: null,
-        userWaits: null,
+        blockingWaits: null,
         featureVersion: FEATURE_VERSION,
         estimatorError: null,
         createdAt: Date.now(),
@@ -309,18 +331,36 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(
     () => ctx.on('session/event', (session, event) => {
+      const sessionId = session?.id
+      if (typeof sessionId !== 'string') return
       if (event?.type !== 'turn/end') return
-      const record = claims.get(session?.id)
-      if (!record || record.status === 'done' || record.turn !== event.data?.turn) return
+      const turn = event.data?.turn
+      const record = claims.get(sessionId)
+      if (!record || record.status === 'done' || record.turn !== turn) return
       const endedAt = Date.now()
       const timing = finishTaskTiming(record, endedAt)
       record.wallMs = timing.wallMs
       record.waitingMs = timing.waitingMs
       record.actualMs = timing.actualMs
-      record.userWaits = null
+      record.blockingWaits = null
       record.completedAt = endedAt
       record.outcome = event.data?.reason?.kind ?? 'unknown'
       record.status = 'done'
+
+      if (timing.waitingMs > 0) {
+        try {
+          turnTimings.record({
+            sessionId,
+            turn,
+            at: endedAt,
+            wallMs: timing.wallMs,
+            waitingMs: timing.waitingMs,
+            outcome: record.outcome,
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`time-expectation: completion annotation store failed: ${error?.message ?? error}`)
+        }
+      }
 
       if (record.outcome === 'completed'
         && record.fallback !== true
@@ -362,7 +402,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(
     () => ctx.on('agent/paused', ({ agent, id }) => {
       const record = claims.get(agent?.id)
-      if (record) beginUserWait(record, id)
+      if (record) beginBlockingWait(record, id)
     }),
     'time-expectation: exclude user-decision wait start',
   )
@@ -370,13 +410,30 @@ export function apply(ctx, config = {}) {
   ctx.effect(
     () => ctx.on('agent/resumed', ({ agent, id }) => {
       const record = claims.get(agent?.id)
-      if (record) endUserWait(record, id)
+      if (record) endBlockingWait(record, id)
     }),
     'time-expectation: exclude user-decision wait end',
   )
 
+  ctx.effect(
+    () => ctx.on('session/event', (session, event) => {
+      if (event?.type !== 'llm/retry' && event?.type !== 'llm/retry-started') return
+      const record = claims.get(session?.id)
+      if (!record || record.status === 'done' || event.data?.turn !== record.turn) return
+      const waitId = networkRetryWaitId(event.data)
+      if (waitId === null) return
+      const at = Number.isFinite(event.time) ? event.time : Date.now()
+      if (event.type === 'llm/retry') {
+        beginBlockingWait(record, waitId, at)
+      } else {
+        endBlockingWait(record, waitId, at)
+      }
+    }),
+    'time-expectation: exclude network retry waits',
+  )
+
   ctx.effect(() => {
-    const disposers = createRoutes(ctx, claims, history, usageStore, modelManager)
+    const disposers = createRoutes(ctx, claims, history, usageStore, modelManager, turnTimings)
       .map((definition) => ctx.webServer.register(definition))
     return () => {
       for (const dispose of disposers.splice(0)) dispose()
