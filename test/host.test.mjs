@@ -90,7 +90,11 @@ function mountHostTest(t, options = {}) {
     logger: { warn() {} },
   }
   if (typeof options.beforeApply === 'function') options.beforeApply(dir)
-  apply(ctx, { dataDir: dir, autoTrain: false, estimateTimeoutMs: 2000 })
+  apply(ctx, {
+    dataDir: options.dataDir === undefined ? dir : options.dataDir,
+    autoTrain: false,
+    estimateTimeoutMs: 2000,
+  })
 
   const before = () => events.length
   const state = async () => {
@@ -419,6 +423,34 @@ test('reports the current turn output speed and resets it for the next turn', as
   host.sessionEvent({ type: 'turn/start', time: 3000, data: { turn: 2 } })
   state = await host.state()
   assert.equal(state.turnSpeed, null)
+})
+
+test('exposes active elapsed time for the remaining-minute estimate', async (t) => {
+  const host = mountHostTest(t)
+  await host.preStep([humanEvent(1, '查看当前已经用了多少时间').data], 1)
+  const running = await host.state()
+  assert.ok(Number.isFinite(running.current.elapsedMs))
+  await sleep(20)
+  const later = await host.state()
+  assert.ok(later.current.elapsedMs >= running.current.elapsedMs)
+  host.endTurn(1, 'completed')
+  const done = await host.state()
+  assert.equal(done.current.elapsedMs, done.current.actualMs)
+})
+
+test('expands $DSH_HOME in the configured data directory', async (t) => {
+  const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-home-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = dshHome
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    fs.rmSync(dshHome, { recursive: true, force: true })
+  })
+  const host = mountHostTest(t, { dataDir: '$DSH_HOME/time-expectation' })
+  await host.preStep([humanEvent(1, '配置目录使用占位符').data], 1)
+  host.endTurn(1, 'completed')
+  assert.equal(fs.existsSync(path.join(dshHome, 'time-expectation', SAMPLE_FILE)), true)
 })
 
 test('falls back safely when model estimation fails and never blocks the task', async (t) => {

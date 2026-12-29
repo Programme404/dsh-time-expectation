@@ -3,7 +3,9 @@ import test from 'node:test'
 
 import {
   beginBlockingWait,
+  checkpointTaskTiming,
   createWaitTracker,
+  currentElapsedMs,
   endBlockingWait,
   finishTaskTiming,
   networkRetryWaitId,
@@ -80,6 +82,20 @@ test('the waiting interval never exceeds the measured wall time', () => {
     waitingMs: 100,
     actualMs: 0,
   })
+})
+
+test('reports active elapsed time and freezes it while paused', () => {
+  const current = record()
+  assert.equal(beginBlockingWait(current, 'wait', 1000), true)
+  assert.equal(endBlockingWait(current, 'wait', 1200), true)
+  assert.equal(currentElapsedMs(current, 1600), 400)
+  assert.equal(checkpointTaskTiming(current, 1600), true)
+  current.status = 'paused'
+  assert.equal(currentElapsedMs(current, 999999), 400)
+  current.status = 'done'
+  current.actualMs = 250
+  assert.equal(currentElapsedMs(current, 999999), 250)
+  assert.equal(currentElapsedMs(null), 0)
 })
 
 test('derives one stable id per provider retry attempt', () => {

@@ -27,20 +27,20 @@
         chars: '{n} 字',
         charsTitle: '当前草稿字数',
         estimating: '正在评估任务复杂度…',
-        estimated: '模型预计约 {est}',
-        fallbackEstimate: '模型估算暂不可用，暂按约 {est}',
-        actual: '实际 {duration}',
+        estimated: '预计还需{minutes}分',
+        used: '用时{minutes}分{seconds}秒',
         ended: '任务未正常完成',
         paused: '已暂停计时',
-        pausedEstimate: '已暂停计时 · 预计约 {est}',
+        pausedEstimate: '已暂停计时 · 预计还需{minutes}分',
         pausedNote: '暂停期间和进度汇报不计入任务用时；继续后累计暂停前的提示词和用时。',
         'complexity.simple': '轻量',
         'complexity.moderate': '常规',
         'complexity.complex': '复杂',
         'complexity.very_complex': '大型',
-        title: '发送后先由模型评估任务复杂度与处理用时，再执行任务；完成时记录实际用时。',
+        title: '发送后先由模型评估任务复杂度与处理用时，再执行任务；完成时显示用时。',
+        fallbackNote: '估算模型暂不可用，当前显示为按提示词长度回退的粗略值。',
         reasonLabel: '估算依据：{reason}',
-        waitingNote: '实际用时已扣除等待用户决定和网络重试的时间：{duration}',
+        waitingNote: '任务用时已扣除等待用户决定和网络重试的时间：{duration}',
         complexityNote: '任务复杂度：{value}',
         calibrationLabel: '校准方式：{source}',
         'calibration.mlp': '本地浅层网络（{n} 个训练样本）',
@@ -63,20 +63,20 @@
         chars: '{n} chars',
         charsTitle: 'Characters in the current draft',
         estimating: 'Assessing task complexity…',
-        estimated: 'Model estimate: {est}',
-        fallbackEstimate: 'Estimate unavailable; rough fallback: {est}',
-        actual: 'actual {duration}',
+        estimated: 'About {minutes} min left',
+        used: 'Used {minutes}m {seconds}s',
         ended: 'Task did not complete',
         paused: 'Timing paused',
-        pausedEstimate: 'Timing paused · estimate {est}',
+        pausedEstimate: 'Timing paused · about {minutes} min left',
         pausedNote: 'The pause and progress-report turn do not count toward task time; continuing keeps the earlier prompt and time.',
         'complexity.simple': 'Light',
         'complexity.moderate': 'Standard',
         'complexity.complex': 'Complex',
         'complexity.very_complex': 'Large',
-        title: 'After sending, the model assesses task complexity and duration before the task runs; actual time is recorded at completion.',
+        title: 'After sending, the model assesses task complexity and duration before the task runs; used time is shown on completion.',
+        fallbackNote: 'The estimator was unavailable; this is a rough fallback based on prompt length.',
         reasonLabel: 'Model rationale: {reason}',
-        waitingNote: 'Actual duration excludes time spent waiting for user decisions and network retries: {duration}',
+        waitingNote: 'Used time excludes time spent waiting for user decisions and network retries: {duration}',
         complexityNote: 'Task complexity: {value}',
         calibrationLabel: 'Calibration: {source}',
         'calibration.mlp': 'local shallow network ({n} training samples)',
@@ -139,6 +139,25 @@
         return minutes === 0
           ? tt('durHours', { n: hours })
           : tt('durHoursMinutes', { h: hours, m: minutes })
+      }
+
+      function estimateRemainingMinutes(current) {
+        const total = Number(current?.estimatedSeconds)
+        if (!Number.isFinite(total) || total <= 0) return 0
+        const elapsed = Number.isFinite(current?.elapsedMs) && current.elapsedMs > 0
+          ? current.elapsedMs / 1000
+          : 0
+        const remaining = Math.max(0, total - elapsed)
+        if (remaining <= 0) return 0
+        return Math.max(1, Math.round(remaining / 60))
+      }
+
+      function usedTimeText(ms) {
+        const totalSeconds = Math.max(1, Math.round((Number(ms) || 0) / 1000))
+        return tt('used', {
+          minutes: Math.floor(totalSeconds / 60),
+          seconds: totalSeconds % 60,
+        })
       }
 
       function taskDurationText(ms) {
@@ -450,10 +469,10 @@
         }, [sessionId, turnSpeedValue])
 
         if (!sessionId) return null
-        // While composing the next prompt, the input row shows only its
-        // character count. The last completed estimate returns once the
-        // composer is empty again (or while a task is actually running).
-        if (!running && hasDraft) return null
+        // While composing the next prompt, in-progress timing hides behind the
+        // character count, but a completed "used time" row stays visible until
+        // the next task starts or the session changes.
+        if (!running && hasDraft && currentStatus !== 'done') return null
         const current = snapshot?.current
         if (!current) {
           if (!running) return null
@@ -465,6 +484,9 @@
         }
 
         const titleParts = [tt('title')]
+        if (current.fallback === true) {
+          titleParts.push(tt('fallbackNote'))
+        }
         if (typeof current.reason === 'string' && current.reason !== '') {
           titleParts.push(tt('reasonLabel', { reason: current.reason }))
         }
@@ -507,7 +529,7 @@
           return h(EstimateLine, {
             status: 'paused',
             text: Number.isFinite(current.estimatedSeconds) && current.estimatedSeconds > 0
-              ? tt('pausedEstimate', { est: durationText(current.estimatedSeconds) })
+              ? tt('pausedEstimate', { minutes: estimateRemainingMinutes(current) })
               : tt('paused'),
             title: titleParts.join('\n'),
           })
@@ -517,7 +539,7 @@
 
         if (Number.isFinite(current.actualMs)) {
           const actualParts = [
-            tt('actual', { duration: durationText(Math.max(1, Math.round(current.actualMs / 1000))) }),
+            usedTimeText(current.actualMs),
           ]
           if (current.status === 'done' && current.outcome !== 'completed') {
             actualParts.push(tt('ended'))
@@ -540,16 +562,9 @@
           return h(EstimateLine, { status: 'estimating', text: tt('estimating'), title })
         }
 
-        const parts = []
-        if (current.fallback === true) {
-          parts.push(tt('fallbackEstimate', { est: durationText(current.estimatedSeconds) }))
-        } else {
-          parts.push(tt('estimated', { est: durationText(current.estimatedSeconds) }))
-        }
-
         return h(EstimateLine, {
           status: current.status === 'done' ? 'done' : 'estimated',
-          text: parts.join(' · '),
+          text: tt('estimated', { minutes: estimateRemainingMinutes(current) }),
           title,
         })
       }

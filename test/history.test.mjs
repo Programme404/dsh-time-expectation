@@ -12,6 +12,7 @@ import {
   SAMPLE_FILE,
   createHistoryStore,
   defaultDataDir,
+  expandDshHome,
   summarizeHistory,
 } from '../lib/history.js'
 
@@ -116,4 +117,16 @@ test('uses DSH_HOME for the default data directory', () => {
     defaultDataDir({ DSH_HOME: 'C:\\dsh-home' }, 'C:\\Users\\demo'),
     path.join('C:\\dsh-home', 'time-expectation'),
   )
+})
+
+test('expands the documented DSH_HOME placeholder in configured paths', () => {
+  const env = { DSH_HOME: 'C:\\dsh-home' }
+  assert.equal(expandDshHome('$DSH_HOME/time-expectation', env), 'C:\\dsh-home/time-expectation')
+  assert.equal(expandDshHome('${DSH_HOME}/cache', env), 'C:\\dsh-home/cache')
+  assert.equal(
+    expandDshHome('$DSH_HOME/time-expectation', {}, 'C:\\Users\\demo'),
+    `${path.join('C:\\Users\\demo', '.dsh')}/time-expectation`,
+  )
+  assert.equal(expandDshHome('relative/path', env), 'relative/path')
+  assert.equal(expandDshHome(undefined, env), undefined)
 })

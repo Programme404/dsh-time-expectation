@@ -2,7 +2,7 @@ import path from 'node:path'
 
 import { buildTaskContextText, countPromptChars, fallbackEstimateSeconds } from './lib/time.js'
 import { estimateTask, ESTIMATE_TIMEOUT_MS } from './lib/estimator.js'
-import { createHistoryStore, defaultDataDir } from './lib/history.js'
+import { createHistoryStore, defaultDataDir, expandDshHome } from './lib/history.js'
 import { FEATURE_VERSION, extractFeatures, shrunkResidualFor } from './lib/features.js'
 import { createUsageStore, usageEntryFromResult, USAGE_FILE } from './lib/usage.js'
 import { createModelManager } from './lib/model-manager.js'
@@ -12,6 +12,7 @@ import { createTurnTimingStore } from './lib/turn-timings.js'
 import {
   beginBlockingWait,
   checkpointTaskTiming,
+  currentElapsedMs,
   endBlockingWait,
   finishTaskTiming,
   networkRetryWaitId,
@@ -94,6 +95,7 @@ function publicRecord(record) {
     fallback: record.fallback === true,
     calibration: record.calibration ?? null,
     actualMs: record.actualMs ?? null,
+    elapsedMs: currentElapsedMs(record),
     wallMs: record.wallMs ?? null,
     waitingMs: record.waitingMs ?? null,
     outcome: record.outcome ?? null,
@@ -174,10 +176,12 @@ function createRoutes(ctx, claims, history, usageStore, modelManager, turnTiming
 }
 
 export function apply(ctx, config = {}) {
-  const dataDir = typeof config.dataDir === 'string' && config.dataDir !== ''
-    ? config.dataDir
-    : (typeof config.historyFile === 'string' && config.historyFile !== ''
-        ? path.dirname(config.historyFile)
+  const configuredDataDir = expandDshHome(config.dataDir)
+  const configuredHistoryFile = expandDshHome(config.historyFile)
+  const dataDir = typeof configuredDataDir === 'string' && configuredDataDir !== ''
+    ? configuredDataDir
+    : (typeof configuredHistoryFile === 'string' && configuredHistoryFile !== ''
+        ? path.dirname(configuredHistoryFile)
         : defaultDataDir())
   const estimateTimeoutMs = Number.isFinite(config.estimateTimeoutMs) && config.estimateTimeoutMs > 0
     ? config.estimateTimeoutMs

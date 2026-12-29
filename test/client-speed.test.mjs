@@ -371,6 +371,8 @@ function loadClient(fetch, document, MutationObserver) {
     fetch,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     console,
   }
   vm.createContext(context)
@@ -492,6 +494,7 @@ test('shows paused timing instead of an abnormal ending after a manual pause', a
     fallback: false,
     calibration: { source: 'llm-base' },
     actualMs: null,
+    elapsedMs: 60000,
     wallMs: null,
     waitingMs: null,
     outcome: null,
@@ -508,9 +511,84 @@ test('shows paused timing instead of an abnormal ending after a manual pause', a
   })
 
   await waitFor(dock, () => dock.tree?.props?.status === 'paused', 'paused estimate line')
-  assert.equal(dock.tree.props.text, '已暂停计时 · 预计约 2 分钟')
+  assert.equal(dock.tree.props.text, '已暂停计时 · 预计还需1分')
   assert.match(dock.tree.props.title, /暂停期间和进度汇报不计入任务用时/)
   assert.doesNotMatch(dock.tree.props.text, /未正常完成/)
 
   dock.unmount()
+})
+
+test('shows remaining whole minutes after subtracting active elapsed time', async (t) => {
+  const document = createDom()
+  const mutations = createMutationObserver()
+  const state = createStateFetch(null, {
+    status: 'estimated',
+    turn: 2,
+    chars: 10,
+    baseSeconds: 336,
+    estimatedSeconds: 336,
+    complexity: 'moderate',
+    reason: '测试剩余时间',
+    fallback: true,
+    calibration: { source: 'fallback' },
+    actualMs: null,
+    elapsedMs: 150000,
+    wallMs: null,
+    waitingMs: null,
+    outcome: null,
+    historyRecorded: false,
+    estimatorError: null,
+  })
+
+  const { components, react } = loadClient(state.fetch, document, mutations.MutationObserver)
+  const Dock = components.get('time-expectation-estimate')
+  const dock = react.createRenderer(Dock, {
+    sessionId: 'session-test',
+    useSession: (selector) => selector({ running: true }),
+    useInput: (selector) => selector({ draft: '' }),
+  })
+  t.after(() => dock.unmount())
+
+  await waitFor(dock, () => dock.tree?.props?.status === 'estimated', 'remaining estimate')
+  assert.equal(dock.tree.props.text, '预计还需3分')
+  assert.doesNotMatch(dock.tree.props.text, /秒/)
+  assert.match(dock.tree.props.title, /估算模型暂不可用/)
+
+})
+
+test('shows used time on completion and keeps it while composing the next prompt', async (t) => {
+  const document = createDom()
+  const mutations = createMutationObserver()
+  const state = createStateFetch(null, {
+    status: 'done',
+    turn: 2,
+    chars: 10,
+    baseSeconds: 336,
+    estimatedSeconds: 336,
+    complexity: 'moderate',
+    reason: '完成了',
+    fallback: false,
+    calibration: { source: 'llm-base' },
+    actualMs: 336400,
+    elapsedMs: 336400,
+    wallMs: 336400,
+    waitingMs: 0,
+    outcome: 'completed',
+    historyRecorded: true,
+    estimatorError: null,
+  })
+
+  const { components, react } = loadClient(state.fetch, document, mutations.MutationObserver)
+  const Dock = components.get('time-expectation-estimate')
+  const dock = react.createRenderer(Dock, {
+    sessionId: 'session-test',
+    useSession: (selector) => selector({ running: false }),
+    useInput: (selector) => selector({ draft: '下一条消息' }),
+  })
+  t.after(() => dock.unmount())
+
+  await waitFor(dock, () => dock.tree?.props?.status === 'done', 'completed timing')
+  assert.equal(dock.tree.props.text, '用时5分36秒')
+  assert.doesNotMatch(dock.tree.props.text, /未正常完成/)
+
 })
