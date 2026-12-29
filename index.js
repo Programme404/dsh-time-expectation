@@ -7,6 +7,7 @@ import { FEATURE_VERSION, extractFeatures, shrunkResidualFor } from './lib/featu
 import { createUsageStore, usageEntryFromResult, USAGE_FILE } from './lib/usage.js'
 import { createModelManager } from './lib/model-manager.js'
 import { humanPromptFromMessages, recentConversationContext } from './lib/transcript.js'
+import { createTurnSpeedTracker } from './lib/turn-speed.js'
 import { createTurnTimingStore } from './lib/turn-timings.js'
 import {
   beginBlockingWait,
@@ -100,10 +101,11 @@ function publicRecord(record) {
   }
 }
 
-function statePayload(claims, history, usageStore, modelManager, sessionId) {
+function statePayload(claims, history, usageStore, modelManager, turnSpeed, sessionId) {
   return {
     ok: true,
     current: publicRecord(claims.get(sessionId)),
+    turnSpeed: turnSpeed.forSession(sessionId),
     history: history.summary(),
     model: modelManager.info(),
     usage: usageStore.summary(),
@@ -138,12 +140,12 @@ function createSessionReadRoute(ctx, routePath, payload) {
   }
 }
 
-function createRoutes(ctx, claims, history, usageStore, modelManager, turnTimings) {
+function createRoutes(ctx, claims, history, usageStore, modelManager, turnTimings, turnSpeed) {
   return [
     createSessionReadRoute(
       ctx,
       `${ROUTE_PREFIX}/state`,
-      (sessionId) => statePayload(claims, history, usageStore, modelManager, sessionId),
+      (sessionId) => statePayload(claims, history, usageStore, modelManager, turnSpeed, sessionId),
     ),
     createSessionReadRoute(
       ctx,
@@ -165,6 +167,7 @@ export function apply(ctx, config = {}) {
   const history = createHistoryStore(dataDir)
   const usageStore = createUsageStore(path.join(dataDir, USAGE_FILE))
   const turnTimings = createTurnTimingStore(dataDir)
+  const turnSpeed = createTurnSpeedTracker()
   const modelManager = createModelManager({
     dataDir,
     logger: ctx.logger,
@@ -432,8 +435,20 @@ export function apply(ctx, config = {}) {
     'time-expectation: exclude network retry waits',
   )
 
+  ctx.effect(
+    () => ctx.on('session/event', (session, event) => turnSpeed.onSessionEvent(session, event)),
+    'time-expectation: current turn output speed',
+  )
+
+  ctx.effect(
+    () => ctx.on('session/disposed', (session) => {
+      if (typeof session?.id === 'string') turnSpeed.forget(session.id)
+    }),
+    'time-expectation: forget disposed turn speed',
+  )
+
   ctx.effect(() => {
-    const disposers = createRoutes(ctx, claims, history, usageStore, modelManager, turnTimings)
+    const disposers = createRoutes(ctx, claims, history, usageStore, modelManager, turnTimings, turnSpeed)
       .map((definition) => ctx.webServer.register(definition))
     return () => {
       for (const dispose of disposers.splice(0)) dispose()

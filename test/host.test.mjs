@@ -326,6 +326,40 @@ test('does not persist completion annotations for turns without waits or with st
   assert.deepEqual(await host.turnTimings(), [])
 })
 
+test('reports the current turn output speed and resets it for the next turn', async (t) => {
+  const host = mountHostTest(t)
+  host.sessionEvent({ type: 'turn/start', time: 1000, data: { turn: 1 } })
+  host.sessionEvent({ type: 'step/start', time: 1000, data: { turn: 1, step: 1 } })
+  host.sessionEvent({
+    type: 'assistant/message',
+    time: 2000,
+    data: {
+      turn: 1,
+      step: 1,
+      usage: { outputTokens: 100 },
+      stream: [{ type: 'reasoning-chunks', time0: 1500, dt: [0], texts: ['token'] }],
+    },
+  })
+  host.sessionEvent({ type: 'step/end', time: 2001, data: { turn: 1, step: 1 } })
+
+  let state = await host.state()
+  assert.deepEqual(state.turnSpeed, {
+    turn: 1,
+    outputTokens: 100,
+    decodeMs: 500,
+    tps: 200,
+  })
+
+  host.sessionEvent({ type: 'turn/end', time: 2002, data: { turn: 1, reason: { kind: 'completed' } } })
+  state = await host.state()
+  assert.equal(state.turnSpeed.turn, 1)
+  assert.equal(state.turnSpeed.tps, 200)
+
+  host.sessionEvent({ type: 'turn/start', time: 3000, data: { turn: 2 } })
+  state = await host.state()
+  assert.equal(state.turnSpeed, null)
+})
+
 test('falls back safely when model estimation fails and never blocks the task', async (t) => {
   const host = mountHostTest(t, { responses: ['not a JSON estimate'] })
   const first = humanEvent(1, '帮我检查这段很长的说明')

@@ -53,6 +53,8 @@
         taskDurMinutes: '{m}分{s}秒',
         taskDurHours: '{h}小时{m}分{s}秒',
         taskTimeSuffix: '（任务用时{duration}）',
+        turnSpeed: '本轮 {tps} tok/s',
+        turnSpeedTitle: '第 {turn} 轮输出速度：{tokens} 个输出 tokens，解码 {duration}（含推理 tokens）',
       }
 
       const EN = {
@@ -86,6 +88,8 @@
         taskDurMinutes: '{m}m {s}s',
         taskDurHours: '{h}h {m}m {s}s',
         taskTimeSuffix: ' (task time {duration})',
+        turnSpeed: 'This turn {tps} tok/s',
+        turnSpeedTitle: 'Turn {turn} output speed: {tokens} output tokens over {duration} (includes reasoning tokens)',
       }
 
       let translate
@@ -142,6 +146,83 @@
         if (hours > 0) return tt('taskDurHours', { h: hours, m: minutes, s: seconds })
         if (total >= 60) return tt('taskDurMinutes', { m: minutes, s: seconds })
         return tt('taskDurSeconds', { s: seconds })
+      }
+
+      function tokensPerSecondText(tps) {
+        const value = Math.max(0, Number(tps) || 0)
+        return value >= 10
+          ? String(Math.round(value))
+          : String(Math.round(value * 10) / 10)
+      }
+
+      function tokenCountText(tokens) {
+        return String(Math.max(0, Math.round(Number(tokens) || 0)))
+          .replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+      }
+
+      const turnSpeedBySession = new Map()
+      const turnSpeedListeners = new Set()
+
+      function sameTurnSpeed(left, right) {
+        if (left === right) return true
+        if (!left || !right) return false
+        return left.turn === right.turn
+          && left.outputTokens === right.outputTokens
+          && left.decodeMs === right.decodeMs
+          && left.tps === right.tps
+      }
+
+      function publishTurnSpeed(sessionId, value) {
+        if (typeof sessionId !== 'string' || sessionId === '') return
+        const next = value !== null && typeof value === 'object'
+          && Number.isInteger(value.turn)
+          && Number.isFinite(value.outputTokens)
+          && Number.isFinite(value.decodeMs)
+          && Number.isFinite(value.tps)
+          ? value
+          : null
+        const previous = turnSpeedBySession.get(sessionId) ?? null
+        if (sameTurnSpeed(previous, next)) return
+        if (next === null) turnSpeedBySession.delete(sessionId)
+        else turnSpeedBySession.set(sessionId, next)
+        for (const listener of [...turnSpeedListeners]) {
+          try {
+            listener()
+          } catch {
+            /* one closed dock must not block the others */
+          }
+        }
+      }
+
+      function useTurnSpeed(sessionId) {
+        const [snapshot, setSnapshot] = useState(() => ({
+          sessionId,
+          value: typeof sessionId === 'string' ? turnSpeedBySession.get(sessionId) ?? null : null,
+        }))
+        useEffect(() => {
+          if (typeof sessionId !== 'string' || sessionId === '') {
+            setSnapshot({ sessionId: null, value: null })
+            return undefined
+          }
+          const update = () => {
+            setSnapshot((previous) => {
+              const value = turnSpeedBySession.get(sessionId) ?? null
+              if (previous.sessionId === sessionId && sameTurnSpeed(previous.value, value)) {
+                return previous
+              }
+              return { sessionId, value }
+            })
+          }
+          turnSpeedListeners.add(update)
+          update()
+          return () => {
+            turnSpeedListeners.delete(update)
+          }
+        }, [sessionId])
+        if (snapshot.sessionId !== sessionId) {
+          return typeof sessionId === 'string' ? turnSpeedBySession.get(sessionId) ?? null : null
+        }
+        return snapshot.value
       }
 
       async function requestJson(path) {
@@ -209,6 +290,46 @@
         ])
       }
 
+      function TurnSpeedPill(props) {
+        const sessionId = props.sessionId
+        const speed = useTurnSpeed(sessionId)
+        if (!speed || !Number.isFinite(speed.tps)) return null
+        return h('span', {
+          className: 'dsh-time-expectation-speed',
+          'data-composer-stat': 'activity',
+          title: tt('turnSpeedTitle', {
+            turn: speed.turn,
+            tokens: tokenCountText(speed.outputTokens),
+            duration: durationText(Math.max(1, Math.round(speed.decodeMs / 1000))),
+          }),
+        }, h('span', { className: 'dsh-time-expectation-speed__pill' }, [
+          h('svg', {
+            key: 'icon',
+            className: 'dsh-time-expectation-speed__icon',
+            viewBox: '0 0 24 24',
+            fill: 'none',
+            'aria-hidden': true,
+          },
+          h('path', {
+            d: 'M4.5 16.5a8 8 0 0 1 15 0',
+            stroke: 'currentColor',
+            strokeWidth: 1.8,
+            strokeLinecap: 'round',
+          }),
+          h('path', {
+            d: 'M12 14.5l3.6-4.2',
+            stroke: 'currentColor',
+            strokeWidth: 1.8,
+            strokeLinecap: 'round',
+          }),
+          h('circle', { cx: 12, cy: 14.5, r: 1.4, fill: 'currentColor' })),
+          h('span', {
+            key: 'text',
+            className: 'dsh-time-expectation-speed__text',
+          }, tt('turnSpeed', { tps: tokensPerSecondText(speed.tps) })),
+        ]))
+      }
+
       function TurnEstimateDock(props) {
         const sessionId = props.sessionId
         const running = props.useSession((session) => session?.running) ?? false
@@ -233,7 +354,10 @@
           const load = async () => {
             try {
               const data = await requestJson(statePath(sessionId))
-              if (!cancelled) setSnapshot(data)
+              if (!cancelled) {
+                publishTurnSpeed(sessionId, data?.turnSpeed)
+                setSnapshot(data)
+              }
             } catch {
               /* keep the last rendered estimate; a transient poll failure must not flicker the row */
             }
@@ -444,6 +568,36 @@
       }
 
       const CSS = `
+.dsh-time-expectation-speed {
+  display: inline-flex;
+  min-width: 0;
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
+}
+.dsh-time-expectation-speed__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 1px 8px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-tertiary, #8a94a3);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  line-height: inherit;
+  white-space: nowrap;
+}
+.dsh-time-expectation-speed__icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.dsh-time-expectation-speed__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .dsh-time-expectation-chars {
   color: var(--dsw-alias-label-secondary, #5f6b7a);
   font-size: 12px;
@@ -554,6 +708,18 @@
             order: 5,
           }, TurnEstimateDock)),
           'time-expectation: estimate display',
+        )
+
+        // The built-in "activity" entry reports a whole-Session average. A lower
+        // priority shadows that cell with the current-turn speed only.
+        ctx.effect(
+          () => slots.inject('conversation.composer.dock', () => slots.register({
+            name: 'conversation.composer.dock',
+            id: 'activity',
+            order: 0,
+            priority: -1,
+          }, TurnSpeedPill)),
+          'time-expectation: current turn speed pill',
         )
       }
 

@@ -1,8 +1,8 @@
 {
   "name": "dsh-time-expectation",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
-  "description": "Character count while composing; a cloud model gives a compact base estimate, a locally trained shallow MLP calibrates it from actual durations, completion rows can show task time after waits, and token/cache usage is tracked.",
+  "description": "Character count while composing; a cloud model gives a compact base estimate, a locally trained shallow MLP calibrates it from actual durations, completion rows can show task time after waits, the composer shows the current turn's output speed, and token/cache usage is tracked.",
   "type": "module",
   "exports": {
     ".": "./index.js",
