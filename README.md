@@ -145,3 +145,7 @@ node --test
 node --check index.js
 node --check client.js
 ```
+
+## 发布
+
+推送到 `main` 时，`.github/workflows/publish.yml` 会先运行测试；如果 `package.json` 中的版本尚未发布到 npm，则通过 npm Trusted Publishing（GitHub OIDC）自动发布。发布前只需更新版本号并推送到 `main`，无需在仓库中保存 npm token。npm 端需要为包配置 Trusted Publisher，绑定本仓库和 `publish.yml` 工作流，并允许直接 `npm publish`。
