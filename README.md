@@ -119,10 +119,11 @@
 - 速度替换依赖 DSH 0.4 的 `data-composer-stat="activity"`、`data-session-stats-details` 和 `role="tooltip"` DOM 结构；DSH 若改动这些标记或把速度文本拆分到多个节点，需要同步调整客户端定位逻辑。替换后的文本会在 React 下次渲染时由观察器重新应用；插件停用后可能保留到下次渲染或页面刷新。
 - 手动暂停兼容依赖「暂停与汇报」插件提供的可选 `pauseReport` 服务（`isPausing`、`parseContinuation`）以及 `pause-report` 来源消息的 `Pause report request` / `Continue paused task` 标记。暂停插件不存在、版本不匹配或服务不可用时，被取消的回合仍按原行为显示为未正常完成，继续后的新指令会作为新任务估算。
 - 暂停记录与分段计时只保存在宿主进程内存中；同一进程内重载时间预期插件时会保留，DSH 完整重启后会丢失，当前暂停任务继续后只能重新估算或不再追踪。暂停后若恢复的是带多个自动轮次的 Goal，本插件只把暂停后的首个恢复轮次并入该任务样本，后续自动轮次不并入（与未暂停的 Goal 行为一致）。
+- 插件的 HTTP 接口（`state`、`turn-timings`）依赖 DSH WebServer 的认证与 Connection 的 Host/Origin、远程登录策略，只额外限制为 owner Peer；不再单独要求 loopback。DSH 配置远程访问地址后，远程登录的 owner 浏览器也能读取。
 
 ## 实现
 
-- `index.js`：在 `agent/pre-step` 等待基准估算、执行本地校准并注入主任务上下文；通过可选 `pauseReport` 服务冻结手动暂停的计时，继续时恢复计时或合并提示词重新估算；监听 `turn/end` 记录样本、触发后台训练；提供只读同源 `state` 与 `turn-timings` 路由，`state` 额外返回当前回合速度和当前活动用时；当前计时记录按解析后的数据目录保存在宿主进程中，插件在同一进程内重载后继续使用。
+- `index.js`：在 `agent/pre-step` 等待基准估算、执行本地校准并注入主任务上下文；通过可选 `pauseReport` 服务冻结手动暂停的计时，继续时恢复计时或合并提示词重新估算；监听 `turn/end` 记录样本、触发后台训练；提供经由 DSH WebServer 认证、仅 owner Peer 可读的 `state` 与 `turn-timings` 路由，`state` 额外返回当前回合速度和当前活动用时；当前计时记录按解析后的数据目录保存在宿主进程中，插件在同一进程内重载后继续使用。
 - `lib/estimator.js`：固定系统提示词、短任务/上下文输入、最低推理档位、无工具调用、12 秒超时与取消及 usage 采集。
 - `lib/features.js`：预测时特征、提示词结构统计和历史残差回退。
 - `lib/tiny-mlp.js`：纯 JS 残差 MLP、3 种子集成、AdamW、推理与模型校验。

@@ -201,7 +201,14 @@ function pauseAbort(host, turn) {
   })
 }
 
-async function callRoute(route, { method = 'GET', url, remoteAddress = '127.0.0.1', host = '127.0.0.1:58633', origin } = {}) {
+async function callRoute(route, {
+  method = 'GET',
+  url,
+  remoteAddress = '127.0.0.1',
+  host = '127.0.0.1:58633',
+  origin,
+  principalKind = 'owner',
+} = {}) {
   const headers = { host }
   if (origin !== undefined) headers.origin = origin
   const req = Readable.from([])
@@ -217,7 +224,8 @@ async function callRoute(route, { method = 'GET', url, remoteAddress = '127.0.0.
     writeHead(nextStatus) { status = nextStatus },
     end(chunk) { raw = String(chunk ?? ''); ended = true },
   }
-  await route.handler(req, res)
+  const peer = principalKind === null ? undefined : { principal: { kind: principalKind } }
+  await route.handler(req, res, peer)
   return { status, body: JSON.parse(raw) }
 }
 
@@ -637,23 +645,44 @@ test('does not invoke the estimator on later steps of an already estimated turn'
   assert.equal((await host.state()).current, null)
 })
 
-test('exposes only loopback GET state and validates the session id', async (t) => {
+test('requires an owner peer and validates GET state and session ids', async (t) => {
   assert.deepEqual(inject, ['systemPrompt', 'webServer', 'llm'])
   const host = mountHostTest(t)
   const state = host.routes.get('/api/time-expectation/state')
   const timings = host.routes.get('/api/time-expectation/turn-timings')
+  assert.equal(state.auth, 'required')
+  assert.equal(timings.auth, 'required')
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test' })).status, 200)
-  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', remoteAddress: '192.168.1.4' })).status, 403)
-  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', origin: 'https://evil.example' })).status, 403)
+  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', principalKind: 'guest' })).status, 403)
+  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', principalKind: null })).status, 403)
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', method: 'POST' })).status, 405)
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=' })).status, 400)
+  assert.equal((await callRoute(timings, { url: '/api/time-expectation/turn-timings?sessionId=session-test', principalKind: 'guest' })).status, 403)
   assert.deepEqual(
     (await callRoute(timings, { url: '/api/time-expectation/turn-timings?sessionId=session-test' })).body.turnTimings,
     [],
   )
-  assert.equal((await callRoute(timings, { url: '/api/time-expectation/turn-timings?sessionId=session-test', remoteAddress: '192.168.1.4' })).status, 403)
   assert.equal((await callRoute(timings, { url: '/api/time-expectation/turn-timings?sessionId=session-test', method: 'POST' })).status, 405)
   assert.equal((await callRoute(timings, { url: '/api/time-expectation/turn-timings?sessionId=' })).status, 400)
+})
+
+test('accepts remote owner requests admitted by DSH', async (t) => {
+  const host = mountHostTest(t)
+  const state = host.routes.get('/api/time-expectation/state')
+  const timings = host.routes.get('/api/time-expectation/turn-timings')
+  // DSH Connection checks Host, Origin and credentials before the route
+  // handler runs; a remote request that reaches this handler is owner-only here.
+  const remote = {
+    remoteAddress: '192.168.1.4',
+    host: 'dsh.example.test:3080',
+    origin: 'http://dsh.example.test:3080',
+  }
+  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', ...remote })).status, 200)
+  assert.deepEqual(
+    (await callRoute(timings, { url: '/api/time-expectation/turn-timings?sessionId=session-test', ...remote })).body.turnTimings,
+    [],
+  )
+  assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', ...remote, principalKind: 'guest' })).status, 403)
 })
 
 test('uses a locally trained calibration model when one has passed validation', async (t) => {

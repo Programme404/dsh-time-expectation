@@ -36,37 +36,9 @@ function isValidSessionId(value) {
     && !/[\u0000-\u001f\u007f]/.test(value)
 }
 
-function isLoopbackAddress(address) {
-  if (typeof address !== 'string') return false
-  let normalized = address.toLowerCase()
-  if (normalized.startsWith('::ffff:')) normalized = normalized.slice(7)
-  if (normalized === '::1') return true
-  const match = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized)
-  return match !== null && match.slice(1).every((part) => Number(part) <= 255)
-}
-
-function isLoopbackHostname(hostname) {
-  if (hostname === 'localhost') return true
-  return isLoopbackAddress(hostname.replace(/^\[|\]$/g, ''))
-}
-
-/** Only answer loopback, same-origin requests; forwarding headers are never trusted. */
-function isLoopbackRequest(req) {
-  if (!isLoopbackAddress(req.socket?.remoteAddress)) return false
-  const host = req.headers?.host
-  if (typeof host !== 'string') return false
-  let hostUrl
+function isOwnerPeer(peer) {
   try {
-    hostUrl = new URL(`http://${host}`)
-  } catch {
-    return false
-  }
-  if (!isLoopbackHostname(hostUrl.hostname.toLowerCase())) return false
-  if (req.headers['sec-fetch-site'] === 'cross-site') return false
-  const origin = req.headers.origin
-  if (origin === undefined) return true
-  try {
-    return new URL(origin).host === hostUrl.host
+    return peer?.principal?.kind === 'owner'
   } catch {
     return false
   }
@@ -132,13 +104,19 @@ function resumeSourceOf(messages) {
   return continuation && !reportRequested
 }
 
+/**
+ * WebServer requires an authenticated Peer for these routes and Connection
+ * enforces Host/Origin plus DSH's remote-access configuration before the
+ * handler runs. The handler only adds the plugin's owner-only authorization.
+ */
 function createSessionReadRoute(ctx, routePath, payload) {
   return {
     kind: 'exact',
     path: routePath,
-    handler: async (req, res) => {
-      if (!isLoopbackRequest(req)) {
-        sendJson(res, 403, { ok: false, error: 'forbidden', message: 'only loopback same-origin requests are accepted' })
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (!isOwnerPeer(peer)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden', message: 'owner access is required' })
         return
       }
       if (req.method !== 'GET') {
