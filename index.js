@@ -21,6 +21,9 @@ import {
 export const inject = ['systemPrompt', 'webServer', 'llm']
 
 const ROUTE_PREFIX = '/api/time-expectation'
+const ESTIMATOR_MODEL_ROUTE = `${ROUTE_PREFIX}/estimator-model`
+const MAX_SETTINGS_BODY_BYTES = 8192
+const MODEL_CATALOG_TIMEOUT_MS = 5000
 const MAX_SESSION_ID_CHARS = 256
 const MIN_CALIBRATION_SECONDS = 5
 const MAX_CALIBRATION_SECONDS = 86400
@@ -48,14 +51,149 @@ function nonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 }
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, headers = {}) {
   if (res.writableEnded) return
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
+    ...headers,
   })
   res.end(JSON.stringify(payload))
+}
+
+function httpError(status, code, message) {
+  const error = new Error(message)
+  error.status = status
+  error.code = code
+  return error
+}
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error ?? 'unknown error')
+}
+
+function hasJsonContentType(req) {
+  const raw = req.headers?.['content-type']
+  const value = Array.isArray(raw) ? raw[0] : raw
+  return typeof value === 'string'
+    && value.split(';', 1)[0].trim().toLowerCase() === 'application/json'
+}
+
+async function readJsonBody(req) {
+  const chunks = []
+  let total = 0
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    total += buffer.length
+    if (total > MAX_SETTINGS_BODY_BYTES) {
+      throw httpError(413, 'BODY_TOO_LARGE', 'request body is too large')
+    }
+    chunks.push(buffer)
+  }
+  if (total === 0) {
+    throw httpError(400, 'INVALID_SELECTION', 'request body is required')
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw httpError(400, 'INVALID_BODY', 'request body must be valid JSON')
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw httpError(400, 'INVALID_SELECTION', 'request body must be a JSON object')
+  }
+  return parsed
+}
+
+function listProviderModels(llm, provider) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`model list timed out after ${MODEL_CATALOG_TIMEOUT_MS}ms`))
+    }, MODEL_CATALOG_TIMEOUT_MS)
+  })
+  return Promise.race([
+    Promise.resolve().then(() => llm.listModels(provider)),
+    timeout,
+  ]).finally(() => {
+    clearTimeout(timer)
+  })
+}
+
+/**
+ * Read the model directory the GUI already shows: every registered provider
+ * route, with the models its adapter advertises. A provider whose catalog is
+ * temporarily unavailable stays listed with an error so other providers remain
+ * selectable.
+ */
+async function readEstimatorCatalog(llm) {
+  const listed = await llm.listProviders()
+  const providers = Array.isArray(listed) ? listed : []
+  const rows = await Promise.all(providers.map(async (provider) => {
+    const id = typeof provider?.id === 'string' ? provider.id : ''
+    if (id === '') return null
+    const name = nonEmptyString(provider?.name) ?? id
+    try {
+      const models = await listProviderModels(llm, id)
+      const seen = new Set()
+      const entries = []
+      for (const model of Array.isArray(models) ? models : []) {
+        const modelId = typeof model?.id === 'string' ? model.id : ''
+        if (modelId === '' || seen.has(modelId)) continue
+        seen.add(modelId)
+        entries.push({
+          id: modelId,
+          name: nonEmptyString(model?.name) ?? modelId,
+        })
+      }
+      return { id, name, models: entries }
+    } catch (error) {
+      return {
+        id,
+        name,
+        models: [],
+        error: errorText(error).slice(0, 500),
+      }
+    }
+  }))
+  return rows.filter((row) => row !== null)
+}
+
+function estimatorSaveTarget(ctx) {
+  const editor = typeof ctx.get === 'function' ? ctx.get('configEditor') : undefined
+  const entry = ctx.fiber?.entry
+  if (!editor || typeof editor.edit !== 'function' || entry === undefined) return null
+  return { editor, entry }
+}
+
+function readEstimatorSelection(body) {
+  if (body.provider === null && body.model === null) {
+    return { followTask: true, provider: null, model: null }
+  }
+  const provider = nonEmptyString(body.provider)
+  const model = nonEmptyString(body.model)
+  if (provider === undefined || model === undefined) {
+    throw httpError(400, 'INVALID_SELECTION', 'provider and model must be non-empty strings, or both null')
+  }
+  return { followTask: false, provider, model }
+}
+
+async function validateEstimatorSelection(ctx, provider, model) {
+  const registered = await ctx.llm.listProviders()
+  const known = Array.isArray(registered) ? registered.some((entry) => entry?.id === provider) : false
+  if (!known) {
+    throw httpError(400, 'UNKNOWN_PROVIDER', `provider "${provider}" is not available`)
+  }
+  let models
+  try {
+    models = await listProviderModels(ctx.llm, provider)
+  } catch (error) {
+    throw httpError(503, 'CATALOG_UNAVAILABLE', `could not read models for provider "${provider}": ${errorText(error).slice(0, 300)}`)
+  }
+  if (!Array.isArray(models) || !models.some((entry) => entry?.id === model)) {
+    throw httpError(400, 'UNKNOWN_MODEL', `model "${model}" is not available for provider "${provider}"`)
+  }
 }
 
 function publicRecord(record) {
@@ -144,7 +282,86 @@ function createSessionReadRoute(ctx, routePath, payload) {
   }
 }
 
-function createRoutes(ctx, claims, history, usageStore, modelManager, turnTimings, turnSpeed) {
+function createEstimatorModelRoute(ctx, configured) {
+  return {
+    kind: 'exact',
+    path: ESTIMATOR_MODEL_ROUTE,
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      if (!isOwnerPeer(peer)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden', message: 'owner access is required' })
+        return
+      }
+      const method = req.method ?? 'GET'
+      if (method !== 'GET' && method !== 'POST') {
+        sendJson(
+          res,
+          405,
+          { ok: false, error: 'method-not-allowed', message: 'use GET or POST' },
+          { allow: 'GET, POST' },
+        )
+        return
+      }
+      try {
+        if (method === 'GET') {
+          sendJson(res, 200, {
+            ok: true,
+            canSave: estimatorSaveTarget(ctx) !== null,
+            configured,
+            providers: await readEstimatorCatalog(ctx.llm),
+          })
+          return
+        }
+        if (!hasJsonContentType(req)) {
+          throw httpError(415, 'UNSUPPORTED_MEDIA_TYPE', 'content-type must be application/json')
+        }
+        const target = estimatorSaveTarget(ctx)
+        if (target === null) {
+          throw httpError(409, 'SAVE_UNAVAILABLE', 'configuration cannot be saved in this profile')
+        }
+        const selection = readEstimatorSelection(await readJsonBody(req))
+        if (!selection.followTask) {
+          await validateEstimatorSelection(ctx, selection.provider, selection.model)
+        }
+        await target.editor.edit(target.entry, (current) => {
+          const next = { ...current }
+          if (selection.followTask) {
+            delete next.estimateProvider
+            delete next.estimateModel
+          } else {
+            next.estimateProvider = selection.provider
+            next.estimateModel = selection.model
+          }
+          return next
+        })
+        sendJson(res, 200, {
+          ok: true,
+          configured: selection.followTask
+            ? { provider: null, model: null }
+            : { provider: selection.provider, model: selection.model },
+        })
+      } catch (error) {
+        const status = Number.isInteger(error?.status) ? error.status : 500
+        const code = typeof error?.code === 'string' ? error.code : 'INTERNAL'
+        if (status >= 500) {
+          ctx.logger?.warn?.(`time-expectation estimator route failed: ${error?.stack ?? error}`)
+        }
+        sendJson(res, status, { ok: false, error: code, message: errorText(error) })
+      }
+    },
+  }
+}
+
+function createRoutes(
+  ctx,
+  claims,
+  history,
+  usageStore,
+  modelManager,
+  turnTimings,
+  turnSpeed,
+  estimatorConfig,
+) {
   return [
     createSessionReadRoute(
       ctx,
@@ -156,6 +373,7 @@ function createRoutes(ctx, claims, history, usageStore, modelManager, turnTiming
       `${ROUTE_PREFIX}/turn-timings`,
       (sessionId) => ({ ok: true, turnTimings: turnTimings.forSession(sessionId) }),
     ),
+    createEstimatorModelRoute(ctx, estimatorConfig),
   ]
 }
 
@@ -583,7 +801,20 @@ export function apply(ctx, config = {}) {
   )
 
   ctx.effect(() => {
-    const disposers = createRoutes(ctx, claims, history, usageStore, modelManager, turnTimings, turnSpeed)
+    const estimatorConfig = {
+      provider: configuredEstimateProvider ?? null,
+      model: configuredEstimateModel ?? null,
+    }
+    const disposers = createRoutes(
+      ctx,
+      claims,
+      history,
+      usageStore,
+      modelManager,
+      turnTimings,
+      turnSpeed,
+      estimatorConfig,
+    )
       .map((definition) => ctx.webServer.register(definition))
     return () => {
       for (const dispose of disposers.splice(0)) dispose()

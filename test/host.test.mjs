@@ -54,6 +54,7 @@ function mountHostTest(t, options = {}) {
   const listeners = new Map()
   const services = new Map()
   if (options.pauseReport !== undefined) services.set('pauseReport', options.pauseReport)
+  if (options.configEditor !== undefined) services.set('configEditor', options.configEditor)
   const calls = []
   const responses = options.responses ?? ['{"estimatedSeconds":180,"complexity":"moderate","reason":"需要修改代码并验证"}']
   let responseIndex = 0
@@ -89,6 +90,7 @@ function mountHostTest(t, options = {}) {
     get(name) {
       return services.get(name)
     },
+    fiber: options.fiber,
     logger: { warn() {} },
   }
   if (typeof options.beforeApply === 'function') options.beforeApply(dir)
@@ -213,10 +215,13 @@ async function callRoute(route, {
   host = '127.0.0.1:58633',
   origin,
   principalKind = 'owner',
+  body,
+  contentType,
 } = {}) {
   const headers = { host }
   if (origin !== undefined) headers.origin = origin
-  const req = Readable.from([])
+  if (body !== undefined) headers['content-type'] = contentType ?? 'application/json'
+  const req = Readable.from(body === undefined ? [] : [typeof body === 'string' ? body : JSON.stringify(body)])
   req.method = method
   req.url = url
   req.headers = headers
@@ -764,6 +769,203 @@ test('accepts remote owner requests admitted by DSH', async (t) => {
     [],
   )
   assert.equal((await callRoute(state, { url: '/api/time-expectation/state?sessionId=session-test', ...remote, principalKind: 'guest' })).status, 403)
+})
+
+test('lists the DSH estimator model catalog and the configured override', async (t) => {
+  const llm = {
+    listProviders: () => [
+      { id: 'deepseek-official', name: 'DeepSeek' },
+      { id: 'nccsec', name: 'NCCSEC' },
+      { id: 'broken', name: 'Broken' },
+    ],
+    async listModels(provider) {
+      if (provider === 'deepseek-official') {
+        return [
+          { id: 'deepseek-flash', name: 'DeepSeek Flash' },
+          { id: 'deepseek-flash', name: 'Duplicate entry' },
+        ]
+      }
+      if (provider === 'nccsec') return [{ id: 'cyber-model-1' }]
+      throw new Error('catalog offline')
+    },
+  }
+  const host = mountHostTest(t, {
+    llm,
+    config: { estimateProvider: 'nccsec', estimateModel: 'cyber-model-1' },
+  })
+  const route = host.routes.get('/api/time-expectation/estimator-model')
+  assert.equal(route.auth, 'required')
+
+  const response = await callRoute(route, { url: '/api/time-expectation/estimator-model' })
+  assert.equal(response.status, 200)
+  assert.equal(response.body.ok, true)
+  assert.equal(response.body.canSave, false)
+  assert.deepEqual(response.body.configured, { provider: 'nccsec', model: 'cyber-model-1' })
+  assert.deepEqual(response.body.providers, [
+    {
+      id: 'deepseek-official',
+      name: 'DeepSeek',
+      models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }],
+    },
+    {
+      id: 'nccsec',
+      name: 'NCCSEC',
+      models: [{ id: 'cyber-model-1', name: 'cyber-model-1' }],
+    },
+    { id: 'broken', name: 'Broken', models: [], error: 'catalog offline' },
+  ])
+  assert.equal((await callRoute(route, {
+    url: '/api/time-expectation/estimator-model',
+    principalKind: 'guest',
+  })).status, 403)
+  assert.equal((await callRoute(route, {
+    url: '/api/time-expectation/estimator-model',
+    method: 'PUT',
+  })).status, 405)
+})
+
+test('saves estimator choices and clears them to follow the task model', async (t) => {
+  const edits = []
+  const entry = { options: { id: 'time-expectation', name: 'dsh-time-expectation', config: {} } }
+  const configEditor = {
+    async edit(target, change) {
+      assert.equal(target, entry)
+      edits.push(change({
+        dataDir: 'custom',
+        estimateProvider: 'old-provider',
+        estimateModel: 'old-model',
+        autoTrain: false,
+      }, {}))
+    },
+  }
+  const llm = {
+    listProviders: () => [{ id: 'nccsec', name: 'NCCSEC' }],
+    listModels: async () => [{ id: 'cyber-model-1', name: 'cyber-model-1' }],
+  }
+  const host = mountHostTest(t, { llm, configEditor, fiber: { entry } })
+  const route = host.routes.get('/api/time-expectation/estimator-model')
+  const url = '/api/time-expectation/estimator-model'
+
+  const before = await callRoute(route, { url })
+  assert.equal(before.status, 200)
+  assert.equal(before.body.canSave, true)
+  assert.deepEqual(before.body.configured, { provider: null, model: null })
+
+  const saved = await callRoute(route, {
+    method: 'POST',
+    url,
+    body: { provider: 'nccsec', model: 'cyber-model-1' },
+  })
+  assert.equal(saved.status, 200)
+  assert.deepEqual(saved.body.configured, { provider: 'nccsec', model: 'cyber-model-1' })
+  assert.deepEqual(edits[0], {
+    dataDir: 'custom',
+    estimateProvider: 'nccsec',
+    estimateModel: 'cyber-model-1',
+    autoTrain: false,
+  })
+
+  const cleared = await callRoute(route, {
+    method: 'POST',
+    url,
+    body: { provider: null, model: null },
+  })
+  assert.equal(cleared.status, 200)
+  assert.deepEqual(cleared.body.configured, { provider: null, model: null })
+  assert.deepEqual(edits[1], { dataDir: 'custom', autoTrain: false })
+})
+
+test('rejects estimator selections that DSH no longer lists', async (t) => {
+  let edits = 0
+  const configEditor = { async edit() { edits += 1 } }
+  const llm = {
+    listProviders: () => [{ id: 'nccsec', name: 'NCCSEC' }],
+    listModels: async (provider) => {
+      if (provider === 'nccsec') return [{ id: 'cyber-model-1', name: 'cyber-model-1' }]
+      throw new Error('unexpected provider lookup')
+    },
+  }
+  const host = mountHostTest(t, { llm, configEditor, fiber: { entry: {} } })
+  const route = host.routes.get('/api/time-expectation/estimator-model')
+  const url = '/api/time-expectation/estimator-model'
+  const post = (body, contentType) => callRoute(route, {
+    method: 'POST',
+    url,
+    body,
+    ...(contentType === undefined ? {} : { contentType }),
+  })
+
+  const unknownProvider = await post({ provider: 'missing-provider', model: 'cyber-model-1' })
+  assert.equal(unknownProvider.status, 400)
+  assert.equal(unknownProvider.body.error, 'UNKNOWN_PROVIDER')
+  const unknownModel = await post({ provider: 'nccsec', model: 'missing-model' })
+  assert.equal(unknownModel.status, 400)
+  assert.equal(unknownModel.body.error, 'UNKNOWN_MODEL')
+  const invalidSelection = await post({ provider: 'nccsec', model: '' })
+  assert.equal(invalidSelection.status, 400)
+  assert.equal(invalidSelection.body.error, 'INVALID_SELECTION')
+  const malformed = await post('{')
+  assert.equal(malformed.status, 400)
+  assert.equal(malformed.body.error, 'INVALID_BODY')
+  const wrongType = await post({ provider: 'nccsec', model: 'cyber-model-1' }, 'text/plain')
+  assert.equal(wrongType.status, 415)
+  assert.equal(edits, 0)
+})
+
+test('reports when estimator settings cannot be saved in the current profile', async (t) => {
+  const llm = { listProviders: () => [], listModels: async () => [] }
+  const host = mountHostTest(t, { llm })
+  const route = host.routes.get('/api/time-expectation/estimator-model')
+  const url = '/api/time-expectation/estimator-model'
+  assert.equal((await callRoute(route, { url })).body.canSave, false)
+  const response = await callRoute(route, {
+    method: 'POST',
+    url,
+    body: { provider: null, model: null },
+  })
+  assert.equal(response.status, 409)
+  assert.equal(response.body.error, 'SAVE_UNAVAILABLE')
+})
+
+test('reports a config editor rejection from the estimator save route', async (t) => {
+  const llm = {
+    listProviders: () => [{ id: 'nccsec', name: 'NCCSEC' }],
+    listModels: async () => [{ id: 'cyber-model-1', name: 'cyber-model-1' }],
+  }
+  const configEditor = {
+    async edit() {
+      throw new Error('configuration for time-expectation is overridden by a higher layer')
+    },
+  }
+  const host = mountHostTest(t, { llm, configEditor, fiber: { entry: {} } })
+  const route = host.routes.get('/api/time-expectation/estimator-model')
+  const response = await callRoute(route, {
+    method: 'POST',
+    url: '/api/time-expectation/estimator-model',
+    body: { provider: 'nccsec', model: 'cyber-model-1' },
+  })
+  assert.equal(response.status, 500)
+  assert.equal(response.body.error, 'INTERNAL')
+  assert.match(response.body.message, /higher layer/)
+})
+
+test('bounds provider model listing by a timeout', async (t) => {
+  const llm = {
+    listProviders: () => [{ id: 'slow', name: 'Slow' }],
+    listModels: () => new Promise(() => {}),
+  }
+  const host = mountHostTest(t, { llm })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+  const route = host.routes.get('/api/time-expectation/estimator-model')
+  const pending = callRoute(route, { url: '/api/time-expectation/estimator-model' })
+  await new Promise((resolve) => setImmediate(resolve))
+  t.mock.timers.tick(5000)
+  const response = await pending
+  assert.equal(response.status, 200)
+  assert.equal(response.body.providers.length, 1)
+  assert.deepEqual(response.body.providers[0].models, [])
+  assert.match(response.body.providers[0].error, /model list timed out after 5000ms/)
 })
 
 test('uses a locally trained calibration model when one has passed validation', async (t) => {

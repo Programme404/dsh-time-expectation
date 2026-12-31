@@ -3,8 +3,11 @@
  * Surfaces:
  *   conversation.input.right  — character count only, while composing.
  *   conversation.composer.dock — model estimate / actual duration after send.
- * Route:
+ *   settings.section          — estimator model picker fed by DSH's model directory.
+ *   settings.section.icon     — navigation icon for that picker.
+ * Routes:
  *   GET api/time-expectation/state?sessionId=...
+ *   GET/POST api/time-expectation/estimator-model
  */
 ;(function () {
   const loader = typeof window !== 'undefined' ? window.__ModuleLoader__ : undefined
@@ -15,13 +18,15 @@
     factory(require) {
       const React = require('react')
       const h = React.createElement
-      const { useEffect, useState } = React
+      const { useEffect, useId, useState } = React
 
       const NS = 'dsh-time-expectation'
       const EMPTY_TURN_TIMINGS = []
       const TASK_TIME_ATTRIBUTE = 'data-time-expectation-task-time'
       const ANNOTATABLE_OUTCOMES = new Set(['completed', 'blocked', 'max-tokens', 'forked'])
       const SPEED_VALUE_PATTERN = /(\d+(?:\.\d+)?|--)(\s*(?:tok\/s|jetons\/s|ток\/с))/i
+      const ESTIMATOR_MODEL_PATH = 'api/time-expectation/estimator-model'
+      const ESTIMATOR_PARTIAL_OPTION = '__dsh_time_expectation_partial__'
 
       const ZH = {
         chars: '{n} 字',
@@ -57,6 +62,42 @@
         taskDurMinutes: '{m}分{s}秒',
         taskDurHours: '{h}小时{m}分{s}秒',
         taskTimeSuffix: '（任务用时{duration}）',
+        'settings.nav': '时间预期',
+        'estimator.heading': '估算模型',
+        'estimator.intro': '选择时间预期在任务开始前估算用时所用的模型。默认跟随当前任务模型；这里的设置不会改变主任务使用的模型。',
+        'estimator.current': '当前设置：{value}',
+        'estimator.currentValue': '{provider} · {model}',
+        'estimator.followValue': '跟随当前任务模型',
+        'estimator.partialValue': '仅配置了 {detail}',
+        'estimator.unavailableValue': '{provider} · {model}（当前不可用）',
+        'estimator.fieldLabel': '估算用的云模型',
+        'estimator.followTask': '跟随当前任务模型',
+        'estimator.partialOption': '当前配置不完整：{detail}',
+        'estimator.unavailableOption': '当前配置（不可用）：{provider} · {model}',
+        'estimator.loading': '正在读取 DSH 中已导入的模型…',
+        'estimator.loadFailed': '读取模型列表失败：{message}',
+        'estimator.retry': '重试',
+        'estimator.empty': 'DSH 尚未提供可用模型。请先在“模型”设置中导入或配置提供商与模型。',
+        'estimator.providerErrors': '以下提供商暂时无法读取模型：{providers}',
+        'estimator.partialNotice': '当前只配置了部分字段（{detail}），另一项沿用任务模型。请选择下面的一组完整模型以保存，或改为跟随任务模型。',
+        'estimator.unavailableNotice': '已保存的估算模型当前不在 DSH 的模型列表中（{provider} · {model}）。请选择另一个模型，或改为跟随任务模型。',
+        'estimator.readOnly': '当前环境无法保存插件配置；模型列表仅供查看。可以改为在插件配置中设置 estimateProvider 和 estimateModel。',
+        'estimator.save': '保存',
+        'estimator.saving': '正在保存…',
+        'estimator.saved': '已保存。后续估算会使用所选模型。',
+        'estimator.saveFailed': '保存失败：{message}',
+        'estimator.saveUnavailable': '当前环境无法保存插件配置；请直接在插件配置中设置 estimateProvider 和 estimateModel。',
+        'estimator.invalidSelection': '请选择一个有效的提供商和模型，或选择跟随当前任务模型。',
+        'estimator.unknownProvider': '所选提供商已不再可用，请重新选择。',
+        'estimator.unknownModel': '所选模型已不再可用，请重新选择。',
+        'estimator.catalogUnavailable': '暂时无法读取该提供商的模型列表，请稍后重试。',
+        'estimator.helper': '保存会更新插件配置并重新加载插件；不会改变主任务使用的模型。',
+        'estimator.privacy': '任务正文和最近的上下文会发送给所选估算模型所属的提供商。',
+        'estimator.saveUncertain': '尚未确认保存结果（{message}）。请重新打开设置页查看当前配置。',
+        'estimator.searchPlaceholder': '搜索模型或提供商',
+        'estimator.noMatches': '没有匹配的模型。清除搜索内容可查看全部模型。',
+        'estimator.filteredSelectionOption': '当前选择：{provider} · {model}',
+        'estimator.providerDetail': '{provider}: {message}',
       }
 
       const EN = {
@@ -93,6 +134,42 @@
         taskDurMinutes: '{m}m {s}s',
         taskDurHours: '{h}h {m}m {s}s',
         taskTimeSuffix: ' (task time {duration})',
+        'settings.nav': 'Time expectation',
+        'estimator.heading': 'Estimator model',
+        'estimator.intro': 'Choose the model Time expectation uses to estimate task duration before a task starts. By default it follows the current task model; this setting does not change the model used for the task itself.',
+        'estimator.current': 'Current setting: {value}',
+        'estimator.currentValue': '{provider} · {model}',
+        'estimator.followValue': 'follow the current task model',
+        'estimator.partialValue': 'only {detail} is configured',
+        'estimator.unavailableValue': '{provider} · {model} (currently unavailable)',
+        'estimator.fieldLabel': 'Cloud model for estimates',
+        'estimator.followTask': 'Follow the current task model',
+        'estimator.partialOption': 'Incomplete current setting: {detail}',
+        'estimator.unavailableOption': 'Current setting (unavailable): {provider} · {model}',
+        'estimator.loading': 'Reading models imported in DSH…',
+        'estimator.loadFailed': 'Could not read the model list: {message}',
+        'estimator.retry': 'Retry',
+        'estimator.empty': 'DSH has no available models yet. Import or configure providers and models in Models settings first.',
+        'estimator.providerErrors': 'Could not read models for these providers: {providers}',
+        'estimator.partialNotice': 'Only part of the estimator is configured ({detail}); the other field follows the task model. Select a complete model below to save, or switch to following the task model.',
+        'estimator.unavailableNotice': 'The saved estimator model is not in DSH\'s current model list ({provider} · {model}). Choose another model or switch to following the task model.',
+        'estimator.readOnly': 'This environment cannot save plugin configuration; the model list is read-only. Set estimateProvider and estimateModel in the plugin configuration instead.',
+        'estimator.save': 'Save',
+        'estimator.saving': 'Saving…',
+        'estimator.saved': 'Saved. Later estimates will use the selected model.',
+        'estimator.saveFailed': 'Could not save: {message}',
+        'estimator.saveUnavailable': 'This environment cannot save plugin configuration. Set estimateProvider and estimateModel directly in the plugin configuration.',
+        'estimator.invalidSelection': 'Choose a valid provider and model, or follow the current task model.',
+        'estimator.unknownProvider': 'The selected provider is no longer available. Choose another.',
+        'estimator.unknownModel': 'The selected model is no longer available. Choose another.',
+        'estimator.catalogUnavailable': 'Could not read this provider\'s models. Try again later.',
+        'estimator.helper': 'Saving updates the plugin configuration and reloads the plugin; it does not change the model used for the task.',
+        'estimator.privacy': 'The task text and recent context are sent to the provider of the selected estimator model.',
+        'estimator.saveUncertain': 'The save result is not confirmed ({message}). Reopen the settings page to check the current configuration.',
+        'estimator.searchPlaceholder': 'Search models or providers',
+        'estimator.noMatches': 'No matching models. Clear the search to see all models.',
+        'estimator.filteredSelectionOption': 'Current selection: {provider} · {model}',
+        'estimator.providerDetail': '{provider}: {message}',
       }
 
       let translate
@@ -117,6 +194,116 @@
         }
         return out
       }
+
+      function estimatorOptionValue(provider, model) {
+        return JSON.stringify([provider, model])
+      }
+
+      function parseEstimatorOptionValue(value) {
+        if (typeof value !== 'string' || value === '') return null
+        try {
+          const parsed = JSON.parse(value)
+          if (Array.isArray(parsed)
+            && parsed.length === 2
+            && typeof parsed[0] === 'string'
+            && parsed[0] !== ''
+            && typeof parsed[1] === 'string'
+            && parsed[1] !== '') {
+            return { provider: parsed[0], model: parsed[1] }
+          }
+        } catch {
+          /* not one of this control's provider/model option values */
+        }
+        return null
+      }
+
+      function estimatorOptionFor(configured) {
+        const provider = typeof configured?.provider === 'string' && configured.provider !== ''
+          ? configured.provider
+          : null
+        const model = typeof configured?.model === 'string' && configured.model !== ''
+          ? configured.model
+          : null
+        if (provider === null && model === null) return ''
+        if (provider !== null && model !== null) return estimatorOptionValue(provider, model)
+        return ESTIMATOR_PARTIAL_OPTION
+      }
+
+      function estimatorConfigDetail(configured) {
+        const parts = []
+        if (typeof configured?.provider === 'string' && configured.provider !== '') {
+          parts.push(`estimateProvider=${configured.provider}`)
+        }
+        if (typeof configured?.model === 'string' && configured.model !== '') {
+          parts.push(`estimateModel=${configured.model}`)
+        }
+        return parts.join(', ')
+      }
+
+      function estimatorProvidersOf(snapshot) {
+        return Array.isArray(snapshot?.providers) ? snapshot.providers : []
+      }
+
+      function findEstimatorProvider(providers, id) {
+        for (const provider of providers) {
+          if (provider && provider.id === id) return provider
+        }
+        return null
+      }
+
+      function findEstimatorModel(provider, id) {
+        if (!provider || !Array.isArray(provider.models)) return null
+        for (const model of provider.models) {
+          if (model && model.id === id) return model
+        }
+        return null
+      }
+
+      function estimatorModelLabel(model) {
+        const id = typeof model?.id === 'string' ? model.id : ''
+        const name = typeof model?.name === 'string' && model.name !== '' ? model.name : id
+        return name !== id ? `${name} (${id})` : id
+      }
+
+      function estimatorConfiguredLabel(configured, providers, t) {
+        const providerId = typeof configured?.provider === 'string' && configured.provider !== ''
+          ? configured.provider
+          : null
+        const modelId = typeof configured?.model === 'string' && configured.model !== ''
+          ? configured.model
+          : null
+        if (providerId === null && modelId === null) return t('estimator.followValue')
+        if (providerId !== null && modelId !== null) {
+          const provider = findEstimatorProvider(providers, providerId)
+          const providerName = provider && typeof provider.name === 'string' && provider.name !== ''
+            ? provider.name
+            : providerId
+          const model = findEstimatorModel(provider, modelId)
+          const modelName = model !== null ? estimatorModelLabel(model) : modelId
+          return model !== null
+            ? t('estimator.currentValue', { provider: providerName, model: modelName })
+            : t('estimator.unavailableValue', { provider: providerName, model: modelName })
+        }
+        return t('estimator.partialValue', { detail: estimatorConfigDetail(configured) })
+      }
+
+      function estimatorErrorMessage(error, t) {
+        const code = error && typeof error === 'object' ? error.code : undefined
+        if (code === 'SAVE_UNAVAILABLE') return t('estimator.saveUnavailable')
+        if (code === 'UNKNOWN_PROVIDER') return t('estimator.unknownProvider')
+        if (code === 'UNKNOWN_MODEL') return t('estimator.unknownModel')
+        if (code === 'CATALOG_UNAVAILABLE') return t('estimator.catalogUnavailable')
+        if (code === 'INVALID_SELECTION' || code === 'INVALID_BODY'
+          || code === 'UNSUPPORTED_MEDIA_TYPE' || code === 'BODY_TOO_LARGE') {
+          return t('estimator.invalidSelection')
+        }
+        if (error && typeof error === 'object' && typeof error.message === 'string' && error.message !== '') {
+          return error.message
+        }
+        return String(error ?? '')
+      }
+
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
       function countChars(text) {
         let count = 0
@@ -227,8 +414,8 @@
         }
       }
 
-      async function requestJson(path) {
-        const response = await fetch(path)
+      async function requestJson(path, options) {
+        const response = await fetch(path, options)
         let data
         try {
           data = await response.json()
@@ -238,6 +425,7 @@
         if (!response.ok) {
           const error = new Error(data?.message || data?.error || `HTTP ${response.status}`)
           error.status = response.status
+          if (typeof data?.error === 'string') error.code = data.error
           throw error
         }
         return data
@@ -263,6 +451,32 @@
           d: 'M12 7.5V12l3.1 1.9',
           stroke: 'currentColor',
           strokeWidth: 1.8,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+        }))
+      }
+
+      function SettingsClockIcon(props) {
+        const size = Number.isFinite(props?.size) && props.size > 0 ? props.size : 16
+        const strokeWidth = props?.active === true ? 1.9 : 1.7
+        return h('svg', {
+          width: size,
+          height: size,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          'aria-hidden': true,
+        },
+        h('circle', {
+          cx: 12,
+          cy: 12,
+          r: 8.5,
+          stroke: 'currentColor',
+          strokeWidth,
+        }),
+        h('path', {
+          d: 'M12 7.5V12l3.1 1.9',
+          stroke: 'currentColor',
+          strokeWidth,
           strokeLinecap: 'round',
           strokeLinejoin: 'round',
         }))
@@ -569,7 +783,604 @@
         })
       }
 
+      function EstimatorSettings(props) {
+        const t = typeof props?.t === 'function' ? props.t : tt
+        const [snapshot, setSnapshot] = useState(null)
+        const [status, setStatus] = useState('loading')
+        const [loadError, setLoadError] = useState(null)
+        const [selection, setSelection] = useState('')
+        const [initialSelection, setInitialSelection] = useState('')
+        const [saving, setSaving] = useState(false)
+        const [notice, setNotice] = useState(null)
+        const [reloadKey, setReloadKey] = useState(0)
+        const [filter, setFilter] = useState('')
+        const baseId = useId()
+
+        useEffect(() => {
+          let cancelled = false
+          setStatus('loading')
+          setLoadError(null)
+          requestJson(ESTIMATOR_MODEL_PATH).then(
+            (data) => {
+              if (cancelled) return
+              const record = data && typeof data === 'object' ? data : {}
+              const next = estimatorOptionFor(record.configured)
+              setSnapshot(record)
+              setSelection(next)
+              setInitialSelection(next)
+              setStatus('ready')
+            },
+            (error) => {
+              if (cancelled) return
+              setLoadError(error)
+              setStatus('error')
+            },
+          )
+          return () => { cancelled = true }
+        }, [reloadKey])
+
+        const applySaved = (configured) => {
+          const next = estimatorOptionFor(configured)
+          setSnapshot((current) => (current === null ? current : { ...current, configured }))
+          setSelection(next)
+          setInitialSelection(next)
+        }
+
+        const verifySaved = async (wanted) => {
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            try {
+              const data = await requestJson(ESTIMATOR_MODEL_PATH)
+              const record = data && typeof data === 'object' ? data : {}
+              if (estimatorOptionFor(record.configured) === wanted) return record
+            } catch {
+              /* the reloaded host may not accept requests for a moment */
+            }
+            if (attempt < 3) await sleep(200 * (attempt + 1))
+          }
+          return null
+        }
+
+        const handleSave = async () => {
+          if (saving || status !== 'ready' || snapshot === null || snapshot.canSave !== true) return
+          if (selection === initialSelection) return
+          const pair = selection === '' ? null : parseEstimatorOptionValue(selection)
+          if (selection !== '' && pair === null) return
+          const body = pair === null
+            ? { provider: null, model: null }
+            : { provider: pair.provider, model: pair.model }
+          setSaving(true)
+          setNotice(null)
+          try {
+            const data = await requestJson(ESTIMATOR_MODEL_PATH, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+            })
+            if (!data || typeof data !== 'object' || data.ok !== true
+              || !data.configured || typeof data.configured !== 'object') {
+              throw Object.assign(new Error('invalid save response'), { code: 'INVALID_RESPONSE' })
+            }
+            if (estimatorOptionFor(data.configured) !== selection) {
+              throw Object.assign(new Error('saved selection did not match'), { code: 'INVALID_RESPONSE' })
+            }
+            applySaved(data.configured)
+            setNotice({ kind: 'success' })
+          } catch (error) {
+            let confirmed = null
+            if (error === null || typeof error !== 'object' || typeof error.status !== 'number') {
+              confirmed = await verifySaved(selection)
+            }
+            if (confirmed !== null) {
+              applySaved(confirmed.configured)
+              setNotice({ kind: 'success' })
+            } else if (error !== null && typeof error === 'object' && typeof error.status === 'number') {
+              setNotice({ kind: 'error', error })
+            } else {
+              setNotice({ kind: 'uncertain', error })
+            }
+          } finally {
+            setSaving(false)
+          }
+        }
+
+        const chooseModel = (event) => {
+          setSelection(typeof event?.target?.value === 'string' ? event.target.value : '')
+          setNotice(null)
+        }
+
+        const chooseFilter = (event) => {
+          setFilter(typeof event?.target?.value === 'string' ? event.target.value : '')
+        }
+
+        const header = h('div', { key: 'header', className: 'dsh-time-expectation-settings__header' }, [
+          h('h2', { key: 'title', className: 'dsh-time-expectation-settings__title' }, t('estimator.heading')),
+          h('p', { key: 'intro', className: 'dsh-time-expectation-settings__intro' }, t('estimator.intro')),
+        ])
+
+        if (status === 'loading') {
+          return h('section', { className: 'dsh-time-expectation-settings' }, [
+            header,
+            h('div', { key: 'card', className: 'dsh-time-expectation-settings__card' },
+              h('p', {
+                className: 'dsh-time-expectation-settings__note',
+                role: 'status',
+                'aria-live': 'polite',
+              }, t('estimator.loading'))),
+          ])
+        }
+
+        if (status === 'error' || snapshot === null) {
+          return h('section', { className: 'dsh-time-expectation-settings' }, [
+            header,
+            h('div', { key: 'card', className: 'dsh-time-expectation-settings__card' }, [
+              h('p', {
+                key: 'error',
+                className: 'dsh-time-expectation-settings__note dsh-time-expectation-settings__note--error',
+                role: 'alert',
+              }, t('estimator.loadFailed', { message: estimatorErrorMessage(loadError, t) })),
+              h('div', { key: 'actions', className: 'dsh-time-expectation-settings__actions' },
+                h('button', {
+                  type: 'button',
+                  className: 'dsh-time-expectation-settings__button dsh-time-expectation-settings__button--outline',
+                  onClick: () => setReloadKey((value) => value + 1),
+                }, t('estimator.retry'))),
+            ]),
+          ])
+        }
+
+        const providers = estimatorProvidersOf(snapshot)
+        const canSave = snapshot.canSave === true
+        const configured = snapshot.configured
+        const configuredOption = estimatorOptionFor(configured)
+        const configuredPair = parseEstimatorOptionValue(configuredOption)
+        const configuredProvider = configuredPair === null
+          ? null
+          : findEstimatorProvider(providers, configuredPair.provider)
+        const configuredModel = configuredPair === null
+          ? null
+          : findEstimatorModel(configuredProvider, configuredPair.model)
+        const initialPartial = configuredOption === ESTIMATOR_PARTIAL_OPTION
+        const initialUnavailable = configuredPair !== null && configuredModel === null
+        const selectionPair = parseEstimatorOptionValue(selection)
+        const selectionAvailable = selection === ''
+          || (selectionPair !== null
+            && findEstimatorModel(
+              findEstimatorProvider(providers, selectionPair.provider),
+              selectionPair.model,
+            ) !== null)
+        const groups = []
+        const failedProviders = []
+        let modelCount = 0
+        for (const provider of providers) {
+          if (!provider || typeof provider.id !== 'string' || provider.id === '') continue
+          const providerName = typeof provider.name === 'string' && provider.name !== ''
+            ? provider.name
+            : provider.id
+          if (typeof provider.error === 'string' && provider.error !== '') {
+            failedProviders.push({ id: provider.id, name: providerName, message: provider.error })
+          }
+          const models = Array.isArray(provider.models)
+            ? provider.models.filter((model) => model && typeof model.id === 'string' && model.id !== '')
+            : []
+          if (models.length === 0) continue
+          groups.push({ id: provider.id, name: providerName, models })
+          modelCount += models.length
+        }
+        const showSearch = modelCount > 4
+        const query = showSearch ? filter.trim().toLowerCase() : ''
+        const visibleGroups = []
+        if (query === '') {
+          visibleGroups.push(...groups)
+        } else {
+          for (const group of groups) {
+            const providerMatches = group.name.toLowerCase().includes(query)
+              || group.id.toLowerCase().includes(query)
+            const models = providerMatches
+              ? group.models
+              : group.models.filter((model) => {
+                const name = typeof model.name === 'string' ? model.name : model.id
+                return name.toLowerCase().includes(query) || model.id.toLowerCase().includes(query)
+              })
+            if (models.length > 0) visibleGroups.push({ ...group, models })
+          }
+        }
+        const hasVisibleModels = visibleGroups.length > 0
+        const filteredEmpty = showSearch && query !== '' && !hasVisibleModels && modelCount > 0
+        const selectedVisible = selectionPair !== null && visibleGroups.some((group) => (
+          group.id === selectionPair.provider
+          && group.models.some((model) => model.id === selectionPair.model)
+        ))
+        const hasSpecialSelectedOption = (initialPartial && selection === ESTIMATOR_PARTIAL_OPTION)
+          || (initialUnavailable && selection === initialSelection)
+        const showFilteredSelection = showSearch
+          && query !== ''
+          && selectionPair !== null
+          && selectionAvailable
+          && !selectedVisible
+          && !hasSpecialSelectedOption
+        const selectionProvider = selectionPair === null
+          ? null
+          : findEstimatorProvider(providers, selectionPair.provider)
+        const selectionModel = selectionPair === null
+          ? null
+          : findEstimatorModel(selectionProvider, selectionPair.model)
+        const dirty = selection !== initialSelection
+        const canSaveNow = canSave && dirty && selectionAvailable && !saving
+        const selectId = `${baseId}-estimator-model`
+        const currentId = `${baseId}-estimator-current`
+        const notesId = `${baseId}-estimator-notes`
+        const options = [
+          h('option', { key: 'follow', value: '' }, t('estimator.followTask')),
+        ]
+        if (initialPartial) {
+          options.push(h('option', {
+            key: 'current-partial',
+            value: ESTIMATOR_PARTIAL_OPTION,
+            disabled: true,
+          }, t('estimator.partialOption', { detail: estimatorConfigDetail(configured) })))
+        } else if (initialUnavailable) {
+          options.push(h('option', {
+            key: 'current-unavailable',
+            value: initialSelection,
+            disabled: true,
+          }, t('estimator.unavailableOption', {
+            provider: configuredPair.provider,
+            model: configuredPair.model,
+          })))
+        }
+        if (showFilteredSelection) {
+          options.push(h('option', {
+            key: 'filtered-selection',
+            value: selection,
+            disabled: true,
+          }, t('estimator.filteredSelectionOption', {
+            provider: selectionProvider && typeof selectionProvider.name === 'string' && selectionProvider.name !== ''
+              ? selectionProvider.name
+              : selectionPair.provider,
+            model: selectionModel !== null ? estimatorModelLabel(selectionModel) : selectionPair.model,
+          })))
+        }
+        for (const group of visibleGroups) {
+          options.push(h('optgroup', { key: `provider:${group.id}`, label: group.name },
+            group.models.map((model) => h('option', {
+              key: `model:${model.id}`,
+              value: estimatorOptionValue(group.id, model.id),
+            }, estimatorModelLabel(model)))))
+        }
+
+        const fieldChildren = [
+          h('label', {
+            key: 'label',
+            htmlFor: selectId,
+            className: 'dsh-time-expectation-settings__label',
+          }, t('estimator.fieldLabel')),
+        ]
+        if (showSearch) {
+          fieldChildren.push(h('input', {
+            key: 'search',
+            type: 'search',
+            className: 'dsh-time-expectation-settings__search',
+            value: filter,
+            placeholder: t('estimator.searchPlaceholder'),
+            'aria-label': t('estimator.searchPlaceholder'),
+            'aria-controls': selectId,
+            autoComplete: 'off',
+            spellCheck: false,
+            disabled: !canSave || saving,
+            onChange: chooseFilter,
+          }))
+        }
+        fieldChildren.push(h('select', {
+          key: 'select',
+          id: selectId,
+          className: 'dsh-time-expectation-settings__select',
+          value: selection,
+          'aria-describedby': `${currentId} ${notesId}`,
+          'aria-busy': saving || undefined,
+          onChange: chooseModel,
+          disabled: !canSave || saving,
+        }, options))
+
+        const noteChildren = []
+        if (selection !== '') {
+          noteChildren.push(h('p', {
+            key: 'privacy',
+            className: 'dsh-time-expectation-settings__note',
+          }, t('estimator.privacy')))
+        }
+        if (initialPartial) {
+          noteChildren.push(h('p', {
+            key: 'partial',
+            className: 'dsh-time-expectation-settings__note dsh-time-expectation-settings__note--warning',
+          }, t('estimator.partialNotice', { detail: estimatorConfigDetail(configured) })))
+        }
+        if (initialUnavailable) {
+          noteChildren.push(h('p', {
+            key: 'unavailable',
+            className: 'dsh-time-expectation-settings__note dsh-time-expectation-settings__note--warning',
+          }, t('estimator.unavailableNotice', {
+            provider: configuredPair.provider,
+            model: configuredPair.model,
+          })))
+        }
+        if (failedProviders.length > 0) {
+          noteChildren.push(h('p', {
+            key: 'provider-errors',
+            className: 'dsh-time-expectation-settings__note dsh-time-expectation-settings__note--warning',
+          }, t('estimator.providerErrors', {
+            providers: failedProviders.map((provider) => provider.name).join(', '),
+          })))
+          for (const provider of failedProviders) {
+            noteChildren.push(h('p', {
+              key: `provider-error:${provider.id}`,
+              className: 'dsh-time-expectation-settings__note dsh-time-expectation-settings__note--warning',
+            }, t('estimator.providerDetail', {
+              provider: provider.name,
+              message: provider.message,
+            })))
+          }
+        }
+        if (modelCount === 0 && failedProviders.length === 0) {
+          noteChildren.push(h('p', {
+            key: 'empty',
+            className: 'dsh-time-expectation-settings__note',
+          }, t('estimator.empty')))
+        }
+        if (filteredEmpty) {
+          noteChildren.push(h('p', {
+            key: 'no-matches',
+            className: 'dsh-time-expectation-settings__note',
+          }, t('estimator.noMatches')))
+        }
+        if (!canSave) {
+          noteChildren.push(h('p', {
+            key: 'read-only',
+            className: 'dsh-time-expectation-settings__note',
+          }, t('estimator.readOnly')))
+        } else {
+          noteChildren.push(h('p', {
+            key: 'helper',
+            className: 'dsh-time-expectation-settings__helper',
+          }, t('estimator.helper')))
+        }
+
+        const cardChildren = []
+        cardChildren.push(h('p', {
+          key: 'current',
+          id: currentId,
+          className: 'dsh-time-expectation-settings__current',
+        }, t('estimator.current', { value: estimatorConfiguredLabel(configured, providers, t) })))
+        cardChildren.push(h('div', {
+          key: 'field',
+          className: 'dsh-time-expectation-settings__field',
+        }, fieldChildren))
+        cardChildren.push(h('div', {
+          key: 'notes',
+          id: notesId,
+          className: 'dsh-time-expectation-settings__notes',
+        }, noteChildren))
+        cardChildren.push(h('div', { key: 'actions', className: 'dsh-time-expectation-settings__actions' },
+          h('button', {
+            type: 'button',
+            className: 'dsh-time-expectation-settings__button dsh-time-expectation-settings__button--primary',
+            disabled: !canSaveNow,
+            'aria-busy': saving || undefined,
+            onClick: handleSave,
+          }, t(saving ? 'estimator.saving' : 'estimator.save'))))
+        if (notice !== null) {
+          if (notice.kind === 'success') {
+            cardChildren.push(h('p', {
+              key: 'notice',
+              className: 'dsh-time-expectation-settings__note dsh-time-expectation-settings__note--success',
+              role: 'status',
+            }, t('estimator.saved')))
+          } else if (notice.kind === 'uncertain') {
+            cardChildren.push(h('p', {
+              key: 'notice',
+              className: 'dsh-time-expectation-settings__note dsh-time-expectation-settings__note--warning',
+              role: 'status',
+            }, t('estimator.saveUncertain', { message: estimatorErrorMessage(notice.error, t) })))
+          } else {
+            cardChildren.push(h('p', {
+              key: 'notice',
+              className: 'dsh-time-expectation-settings__note dsh-time-expectation-settings__note--error',
+              role: 'alert',
+            }, t('estimator.saveFailed', { message: estimatorErrorMessage(notice.error, t) })))
+          }
+        }
+
+        return h('section', { className: 'dsh-time-expectation-settings' }, [
+          header,
+          h('div', { key: 'card', className: 'dsh-time-expectation-settings__card' }, cardChildren),
+        ])
+      }
+
       const CSS = `
+.dsh-time-expectation-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  width: 100%;
+  max-width: 720px;
+  min-width: 0;
+  padding: 8px 0;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-time-expectation-settings__header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-time-expectation-settings__title {
+  margin: 0;
+  font-size: 18px;
+  line-height: 28px;
+  font-weight: 500;
+}
+.dsh-time-expectation-settings__intro {
+  margin: 0;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-time-expectation-settings__card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  padding: 16px;
+  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-alias-settings-card-fill);
+}
+.dsh-time-expectation-settings__current {
+  margin: 0;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+.dsh-time-expectation-settings__field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-time-expectation-settings__notes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-time-expectation-settings__label {
+  font-size: 13px;
+  line-height: 22px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-time-expectation-settings__select {
+  box-sizing: border-box;
+  width: 100%;
+  height: 36px;
+  min-width: 0;
+  padding: 0 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 14px;
+  line-height: 22px;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .dsh-time-expectation-settings__select:hover:not(:disabled) {
+    border-color: var(--dsw-alias-border-selected);
+  }
+}
+.dsh-time-expectation-settings__select:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));
+  outline-offset: 1px;
+}
+.dsh-time-expectation-settings__select:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.dsh-time-expectation-settings__search {
+  box-sizing: border-box;
+  width: 100%;
+  height: 36px;
+  min-width: 0;
+  padding: 0 10px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 14px;
+  line-height: 22px;
+}
+.dsh-time-expectation-settings__search::placeholder {
+  color: var(--dsw-alias-label-secondary);
+}
+@media (hover: hover) {
+  .dsh-time-expectation-settings__search:hover:not(:disabled) {
+    border-color: var(--dsw-alias-border-selected);
+  }
+}
+.dsh-time-expectation-settings__search:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));
+  outline-offset: 1px;
+}
+.dsh-time-expectation-settings__search:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.dsh-time-expectation-settings__note,
+.dsh-time-expectation-settings__helper {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+}
+.dsh-time-expectation-settings__note--warning {
+  color: var(--dsw-alias-state-warn-primary);
+}
+.dsh-time-expectation-settings__note--error {
+  color: var(--dsw-alias-state-error-primary);
+}
+.dsh-time-expectation-settings__note--success {
+  color: var(--dsw-alias-state-success-primary);
+}
+.dsh-time-expectation-settings__actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.dsh-time-expectation-settings__button {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  padding: 0 14px;
+  border: none;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 22px;
+  cursor: pointer;
+}
+.dsh-time-expectation-settings__button:focus-visible {
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));
+  outline-offset: 1px;
+}
+.dsh-time-expectation-settings__button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+.dsh-time-expectation-settings__button--primary {
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
+}
+@media (hover: hover) {
+  .dsh-time-expectation-settings__button--primary:hover:not(:disabled) {
+    background: var(--dsw-alias-button-primary-hover);
+  }
+}
+.dsh-time-expectation-settings__button--outline {
+  border: 0.5px solid var(--dsw-alias-border-l2);
+}
+@media (hover: hover) {
+  .dsh-time-expectation-settings__button--outline:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
 .dsh-time-expectation-chars {
   color: var(--dsw-alias-label-secondary, #5f6b7a);
   font-size: 12px;
@@ -680,6 +1491,25 @@
             order: 5,
           }, TurnEstimateDock)),
           'time-expectation: estimate display',
+        )
+
+        ctx.effect(
+          () => slots.inject('settings.section', () => slots.register({
+            name: 'settings.section',
+            id: 'time-expectation',
+            order: 15,
+            label: () => tt('settings.nav'),
+            locale: NS,
+          }, EstimatorSettings)),
+          'time-expectation: estimator settings',
+        )
+
+        ctx.effect(
+          () => slots.inject('settings.section.icon', () => slots.register({
+            name: 'settings.section.icon',
+            id: 'time-expectation',
+          }, SettingsClockIcon)),
+          'time-expectation: estimator settings icon',
         )
 
       }

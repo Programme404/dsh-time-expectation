@@ -211,6 +211,7 @@ function createActivityDom(document) {
 
 function createReactHarness() {
   let current = null
+  let idCounter = 0
 
   function depsChanged(previous, next) {
     if (next === undefined) return true
@@ -243,6 +244,14 @@ function createReactHarness() {
         hook.value = value
         renderer.schedule()
       }]
+    },
+    useId() {
+      const renderer = current
+      const index = renderer.cursor++
+      if (renderer.hooks[index] === undefined) {
+        renderer.hooks[index] = { value: `:dsh-test-${idCounter++}:` }
+      }
+      return renderer.hooks[index].value
     },
     useEffect(effect, deps) {
       const renderer = current
@@ -359,6 +368,98 @@ async function waitFor(renderer, predicate, label, timeout = 1000) {
     if (Date.now() - started > timeout) throw new Error(`timed out waiting for ${label}`)
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
+}
+
+function findTreeNodes(node, predicate, found = []) {
+  if (node === null || node === undefined || typeof node !== 'object') return found
+  if (Array.isArray(node)) {
+    for (const child of node) findTreeNodes(child, predicate, found)
+    return found
+  }
+  if (predicate(node)) found.push(node)
+  findTreeNodes(node.props?.children, predicate, found)
+  return found
+}
+
+function findTreeNode(node, predicate) {
+  return findTreeNodes(node, predicate)[0] ?? null
+}
+
+function settingsRegistration(registrations) {
+  return registrations.find((entry) => entry.options.name === 'settings.section') ?? null
+}
+
+function createEstimatorFetch(initial, options = {}) {
+  const requests = []
+  let configured = initial
+  let staleConfigured = null
+  let staleVerificationReads = 0
+  const providers = options.providers ?? [
+    {
+      id: 'deepseek-official',
+      name: 'DeepSeek',
+      models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }],
+    },
+    {
+      id: 'nccsec',
+      name: 'NCCSEC',
+      models: [{ id: 'cyber-model-1', name: 'cyber-model-1' }],
+    },
+  ]
+  const fetch = async (url, init = {}) => {
+    requests.push({ url, options: init })
+    if (url !== 'api/time-expectation/estimator-model') throw new Error(`unexpected fetch: ${url}`)
+    if (init.method === 'POST' && options.postError) {
+      return {
+        ok: false,
+        status: options.postError.status,
+        json: async () => ({
+          ok: false,
+          error: options.postError.code,
+          message: options.postError.message,
+        }),
+      }
+    }
+    if (init.method === 'POST') {
+      const previous = configured
+      configured = JSON.parse(init.body)
+      if (options.loseSaveResponse === true) {
+        staleConfigured = previous
+        staleVerificationReads = options.staleVerificationReads ?? 0
+        throw new TypeError('connection lost during reload')
+      }
+      staleConfigured = null
+      staleVerificationReads = 0
+      return { ok: true, status: 200, json: async () => ({ ok: true, configured }) }
+    }
+    let visible = configured
+    if (staleConfigured !== null && staleVerificationReads > 0) {
+      staleVerificationReads -= 1
+      visible = staleConfigured
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        canSave: options.canSave !== false,
+        configured: visible,
+        providers,
+      }),
+    }
+  }
+  return { fetch, requests }
+}
+
+function renderSettings(t, fetch, props = {}) {
+  const document = createDom()
+  const mutations = createMutationObserver()
+  const { registrations, react } = loadClient(fetch, document, mutations.MutationObserver)
+  const registration = settingsRegistration(registrations)
+  assert.ok(registration)
+  const settings = react.createRenderer(registration.component, props)
+  t.after(() => settings.unmount())
+  return settings
 }
 
 function loadClient(fetch, document, MutationObserver) {
@@ -591,4 +692,482 @@ test('shows used time on completion and keeps it while composing the next prompt
   assert.equal(dock.tree.props.text, '用时5分36秒')
   assert.doesNotMatch(dock.tree.props.text, /未正常完成/)
 
+})
+
+test('loads DSH models into the estimator settings and saves custom and follow-task choices', async (t) => {
+  const document = createDom()
+  const mutations = createMutationObserver()
+  const modelFetch = createEstimatorFetch({ provider: null, model: null })
+  const { registrations, react } = loadClient(modelFetch.fetch, document, mutations.MutationObserver)
+  const registration = settingsRegistration(registrations)
+  assert.ok(registration)
+  assert.equal(registration.options.id, 'time-expectation')
+  assert.equal(registration.options.locale, 'dsh-time-expectation')
+  assert.equal(registration.options.label(), '时间预期')
+  assert.ok(registrations.some((entry) => entry.options.name === 'settings.section.icon' && entry.options.id === 'time-expectation'))
+
+  const settings = react.createRenderer(registration.component, {})
+  t.after(() => settings.unmount())
+
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'estimator model selector',
+  )
+  let select = findTreeNode(settings.tree, (node) => node.type === 'select')
+  assert.equal(select.props.value, '')
+  assert.equal(select.props.disabled, false)
+  assert.ok(typeof select.props.id === 'string' && select.props.id !== '')
+  const privacyNote = () => findTreeNode(settings.tree, (node) => (
+    node.type === 'p'
+    && node.props?.children === '任务正文和最近的上下文会发送给所选估算模型所属的提供商。'
+  ))
+  assert.equal(privacyNote(), null)
+  let current = findTreeNode(
+    settings.tree,
+    (node) => typeof node.props?.className === 'string' && node.props.className.includes('__current'),
+  )
+  assert.equal(current.props.children, '当前设置：跟随当前任务模型')
+  assert.ok(typeof current.props.id === 'string' && current.props.id !== '')
+  const notesId = select.props['aria-describedby'].split(' ')[1]
+  assert.equal(select.props['aria-describedby'], `${current.props.id} ${notesId}`)
+  const notes = findTreeNode(settings.tree, (node) => node.props?.id === notesId)
+  assert.ok(notes)
+  const optionValues = findTreeNodes(settings.tree, (node) => node.type === 'option').map((node) => node.props.value)
+  assert.deepEqual(optionValues, [
+    '',
+    JSON.stringify(['deepseek-official', 'deepseek-flash']),
+    JSON.stringify(['nccsec', 'cyber-model-1']),
+  ])
+
+  const targetValue = JSON.stringify(['nccsec', 'cyber-model-1'])
+  select.props.onChange({ target: { value: targetValue } })
+  await waitFor(settings, () => {
+    const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+    return button !== null && button.props.disabled === false
+  }, 'enabled save button')
+  assert.ok(privacyNote())
+
+  let button = findTreeNode(settings.tree, (node) => node.type === 'button')
+  await button.props.onClick()
+  await waitFor(settings, () => {
+    return findTreeNode(settings.tree, (node) => (
+      node.props?.role === 'status'
+      && node.props?.children === '已保存。后续估算会使用所选模型。'
+    )) !== null
+  }, 'saved notice')
+  const firstPost = modelFetch.requests.filter((request) => request.options.method === 'POST')[0]
+  assert.deepEqual(JSON.parse(firstPost.options.body), { provider: 'nccsec', model: 'cyber-model-1' })
+  assert.equal(firstPost.options.headers['content-type'], 'application/json')
+  current = findTreeNode(
+    settings.tree,
+    (node) => typeof node.props?.className === 'string' && node.props.className.includes('__current'),
+  )
+  assert.equal(current.props.children, '当前设置：NCCSEC · cyber-model-1')
+
+  select = findTreeNode(settings.tree, (node) => node.type === 'select')
+  select.props.onChange({ target: { value: '' } })
+  await waitFor(settings, () => {
+    const nextButton = findTreeNode(settings.tree, (node) => node.type === 'button')
+    return nextButton !== null && nextButton.props.disabled === false
+  }, 'enabled follow-task save button')
+  assert.equal(privacyNote(), null)
+  button = findTreeNode(settings.tree, (node) => node.type === 'button')
+  await button.props.onClick()
+  await waitFor(
+    settings,
+    () => modelFetch.requests.filter((request) => request.options.method === 'POST').length === 2,
+    'follow-task save request',
+  )
+  await waitFor(settings, () => {
+    return findTreeNode(settings.tree, (node) => (
+      node.props?.role === 'status'
+      && node.props?.children === '已保存。后续估算会使用所选模型。'
+    )) !== null
+  }, 'follow-task saved notice')
+  const secondPost = modelFetch.requests.filter((request) => request.options.method === 'POST')[1]
+  assert.deepEqual(JSON.parse(secondPost.options.body), { provider: null, model: null })
+  current = findTreeNode(
+    settings.tree,
+    (node) => typeof node.props?.className === 'string' && node.props.className.includes('__current'),
+  )
+  assert.equal(current.props.children, '当前设置：跟随当前任务模型')
+})
+
+test('shows the estimator settings as read-only when the host cannot save configuration', async (t) => {
+  const document = createDom()
+  const mutations = createMutationObserver()
+  const modelFetch = createEstimatorFetch({ provider: null, model: null }, { canSave: false })
+  const { registrations, react } = loadClient(modelFetch.fetch, document, mutations.MutationObserver)
+  const registration = settingsRegistration(registrations)
+  assert.ok(registration)
+  const settings = react.createRenderer(registration.component, {})
+  t.after(() => settings.unmount())
+
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'read-only model selector',
+  )
+  const select = findTreeNode(settings.tree, (node) => node.type === 'select')
+  assert.equal(select.props.disabled, true)
+  const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+  assert.equal(button.props.disabled, true)
+  const notes = findTreeNodes(settings.tree, (node) => node.type === 'p')
+    .map((node) => typeof node.props?.children === 'string' ? node.props.children : '')
+  assert.ok(notes.some((text) => text.includes('当前环境无法保存插件配置')))
+  assert.equal(modelFetch.requests.filter((request) => request.options.method === 'POST').length, 0)
+})
+
+test('shows an incomplete estimator override until it is resolved', async (t) => {
+  const document = createDom()
+  const mutations = createMutationObserver()
+  const modelFetch = createEstimatorFetch({ provider: null, model: 'deepseek-flash' })
+  const { registrations, react } = loadClient(modelFetch.fetch, document, mutations.MutationObserver)
+  const registration = settingsRegistration(registrations)
+  assert.ok(registration)
+  const settings = react.createRenderer(registration.component, {})
+  t.after(() => settings.unmount())
+
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'incomplete-config selector',
+  )
+  const select = findTreeNode(settings.tree, (node) => node.type === 'select')
+  assert.equal(select.props.value, '__dsh_time_expectation_partial__')
+  const partialOption = findTreeNode(settings.tree, (node) => (
+    node.type === 'option' && node.props.value === '__dsh_time_expectation_partial__'
+  ))
+  assert.equal(partialOption.props.disabled, true)
+  assert.equal(partialOption.props.children, '当前配置不完整：estimateModel=deepseek-flash')
+  const notes = findTreeNodes(settings.tree, (node) => node.type === 'p')
+    .map((node) => typeof node.props?.children === 'string' ? node.props.children : '')
+  assert.ok(notes.some((text) => text.includes('当前只配置了部分字段')))
+  assert.equal(findTreeNode(settings.tree, (node) => node.type === 'button').props.disabled, true)
+
+  select.props.onChange({ target: { value: '' } })
+  await waitFor(settings, () => {
+    const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+    return button !== null && button.props.disabled === false
+  }, 'enabled follow-task button after incomplete configuration')
+})
+
+test('offers a retry when the estimator model list cannot be loaded', async (t) => {
+  const document = createDom()
+  const mutations = createMutationObserver()
+  let attempts = 0
+  const fetch = async (url) => {
+    if (url !== 'api/time-expectation/estimator-model') throw new Error(`unexpected fetch: ${url}`)
+    attempts += 1
+    if (attempts === 1) throw new Error('temporary failure')
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        canSave: true,
+        configured: { provider: null, model: null },
+        providers: [],
+      }),
+    }
+  }
+  const { registrations, react } = loadClient(fetch, document, mutations.MutationObserver)
+  const registration = settingsRegistration(registrations)
+  assert.ok(registration)
+  const settings = react.createRenderer(registration.component, {})
+  t.after(() => settings.unmount())
+
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.props?.role === 'alert') !== null,
+    'load failure notice',
+  )
+  const alert = findTreeNode(settings.tree, (node) => node.props?.role === 'alert')
+  assert.match(String(alert.props.children), /读取模型列表失败/)
+  const retry = findTreeNode(settings.tree, (node) => node.type === 'button')
+  assert.equal(retry.props.children, '重试')
+  retry.props.onClick()
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'retry load',
+  )
+  assert.equal(attempts, 2)
+})
+
+test('confirms an estimator save when the host reload loses the save response', async (t) => {
+  const document = createDom()
+  const mutations = createMutationObserver()
+  const modelFetch = createEstimatorFetch({ provider: null, model: null }, { loseSaveResponse: true })
+  const { registrations, react } = loadClient(modelFetch.fetch, document, mutations.MutationObserver)
+  const registration = settingsRegistration(registrations)
+  assert.ok(registration)
+  const settings = react.createRenderer(registration.component, {})
+  t.after(() => settings.unmount())
+
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'estimator model selector',
+  )
+  const select = findTreeNode(settings.tree, (node) => node.type === 'select')
+  select.props.onChange({ target: { value: JSON.stringify(['nccsec', 'cyber-model-1']) } })
+  await waitFor(settings, () => {
+    const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+    return button !== null && button.props.disabled === false
+  }, 'enabled save button')
+  const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+  await button.props.onClick()
+  await waitFor(settings, () => {
+    return findTreeNode(settings.tree, (node) => (
+      node.props?.role === 'status'
+      && node.props?.children === '已保存。后续估算会使用所选模型。'
+    )) !== null
+  }, 'confirmed saved notice')
+  assert.equal(modelFetch.requests.filter((request) => request.options.method === 'POST').length, 1)
+  assert.ok(modelFetch.requests.filter((request) => request.options.method === undefined).length >= 2)
+})
+
+test('retries a stale verification read before confirming an estimator save', async (t) => {
+  const modelFetch = createEstimatorFetch(
+    { provider: null, model: null },
+    { loseSaveResponse: true, staleVerificationReads: 1 },
+  )
+  const settings = renderSettings(t, modelFetch.fetch)
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'estimator model selector',
+  )
+  const select = findTreeNode(settings.tree, (node) => node.type === 'select')
+  select.props.onChange({ target: { value: JSON.stringify(['nccsec', 'cyber-model-1']) } })
+  await waitFor(settings, () => {
+    const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+    return button !== null && button.props.disabled === false
+  }, 'enabled save button')
+  const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+  await button.props.onClick()
+  await waitFor(settings, () => {
+    return findTreeNode(settings.tree, (node) => (
+      node.props?.role === 'status'
+      && node.props?.children === '已保存。后续估算会使用所选模型。'
+    )) !== null
+  }, 'saved after stale verification', 2000)
+  assert.equal(modelFetch.requests.filter((request) => request.options.method === 'POST').length, 1)
+  assert.equal(modelFetch.requests.filter((request) => request.options.method === undefined).length, 3)
+})
+
+test('does not claim an estimator save failed while its result is unconfirmed', async (t) => {
+  const modelFetch = createEstimatorFetch(
+    { provider: null, model: null },
+    { loseSaveResponse: true, staleVerificationReads: 10 },
+  )
+  const settings = renderSettings(t, modelFetch.fetch)
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'estimator model selector',
+  )
+  const select = findTreeNode(settings.tree, (node) => node.type === 'select')
+  select.props.onChange({ target: { value: JSON.stringify(['nccsec', 'cyber-model-1']) } })
+  await waitFor(settings, () => {
+    const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+    return button !== null && button.props.disabled === false
+  }, 'enabled save button')
+  const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+  await button.props.onClick()
+  await waitFor(settings, () => {
+    return findTreeNode(settings.tree, (node) => (
+      node.type === 'p'
+      && typeof node.props?.children === 'string'
+      && node.props.children.startsWith('尚未确认保存结果')
+    )) !== null
+  }, 'unconfirmed save notice', 4000)
+  assert.equal(findTreeNode(settings.tree, (node) => (
+    node.type === 'p'
+    && typeof node.props?.children === 'string'
+    && node.props.children.startsWith('保存失败：')
+  )), null)
+  await waitFor(settings, () => {
+    const nextButton = findTreeNode(settings.tree, (node) => node.type === 'button')
+    return nextButton !== null && nextButton.props.disabled === false
+  }, 'button re-enabled after unconfirmed save')
+  assert.equal(modelFetch.requests.filter((request) => request.options.method === 'POST').length, 1)
+  assert.ok(modelFetch.requests.filter((request) => request.options.method === undefined).length >= 5)
+})
+
+test('shows a rejected estimator save without re-reading the configuration', async (t) => {
+  const modelFetch = createEstimatorFetch(
+    { provider: null, model: null },
+    {
+      postError: {
+        status: 409,
+        code: 'SAVE_UNAVAILABLE',
+        message: 'configuration cannot be saved in this profile',
+      },
+    },
+  )
+  const settings = renderSettings(t, modelFetch.fetch)
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'rejected-save model selector',
+  )
+  const select = findTreeNode(settings.tree, (node) => node.type === 'select')
+  select.props.onChange({ target: { value: JSON.stringify(['nccsec', 'cyber-model-1']) } })
+  await waitFor(settings, () => {
+    const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+    return button !== null && button.props.disabled === false
+  }, 'enabled save button')
+  const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+  await button.props.onClick()
+  await waitFor(settings, () => findTreeNode(settings.tree, (node) => (
+    node.type === 'p'
+    && typeof node.props?.children === 'string'
+    && node.props.children.startsWith('保存失败：')
+  )) !== null, 'rejected save notice')
+  assert.equal(modelFetch.requests.filter((request) => request.options.method === 'POST').length, 1)
+  assert.equal(modelFetch.requests.filter((request) => request.options.method === undefined).length, 1)
+})
+
+test('filters the estimator model list when the catalog is large', async (t) => {
+  const providers = [
+    {
+      id: 'deepseek-official',
+      name: 'DeepSeek',
+      models: [
+        { id: 'deepseek-flash', name: 'DeepSeek Flash' },
+        { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+        { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+      ],
+    },
+    {
+      id: 'nccsec',
+      name: 'NCCSEC',
+      models: [
+        { id: 'cyber-model-1', name: 'cyber-model-1' },
+        { id: 'cyber-model-2', name: 'cyber-model-2' },
+      ],
+    },
+  ]
+  const modelFetch = createEstimatorFetch({ provider: null, model: null }, { providers })
+  const settings = renderSettings(t, modelFetch.fetch)
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'large-catalog model selector',
+  )
+  const search = findTreeNode(settings.tree, (node) => (
+    node.type === 'input' && node.props?.type === 'search'
+  ))
+  assert.ok(search)
+  assert.equal(search.props['aria-label'], '搜索模型或提供商')
+  assert.ok(typeof search.props['aria-controls'] === 'string' && search.props['aria-controls'] !== '')
+  const optionValues = () => findTreeNodes(settings.tree, (node) => node.type === 'option')
+    .map((node) => node.props.value)
+  assert.equal(optionValues().length, 6)
+
+  search.props.onChange({ target: { value: 'cyber' } })
+  await waitFor(settings, () => {
+    const input = findTreeNode(settings.tree, (node) => (
+      node.type === 'input' && node.props?.type === 'search'
+    ))
+    return input !== null && input.props.value === 'cyber'
+  }, 'model search query')
+  assert.deepEqual(optionValues(), [
+    '',
+    JSON.stringify(['nccsec', 'cyber-model-1']),
+    JSON.stringify(['nccsec', 'cyber-model-2']),
+  ])
+
+  let input = findTreeNode(settings.tree, (node) => node.type === 'input' && node.props?.type === 'search')
+  input.props.onChange({ target: { value: 'zzz' } })
+  await waitFor(settings, () => findTreeNode(settings.tree, (node) => (
+    node.type === 'p'
+    && node.props?.children === '没有匹配的模型。清除搜索内容可查看全部模型。'
+  )) !== null, 'no matching models notice')
+  assert.deepEqual(optionValues(), [''])
+
+  input = findTreeNode(settings.tree, (node) => node.type === 'input' && node.props?.type === 'search')
+  input.props.onChange({ target: { value: '' } })
+  await waitFor(settings, () => optionValues().length === 6, 'cleared model search')
+
+  const targetValue = JSON.stringify(['nccsec', 'cyber-model-1'])
+  const select = findTreeNode(settings.tree, (node) => node.type === 'select')
+  select.props.onChange({ target: { value: targetValue } })
+  await waitFor(settings, () => {
+    const button = findTreeNode(settings.tree, (node) => node.type === 'button')
+    return button !== null && button.props.disabled === false
+  }, 'selected model before filtering')
+  input = findTreeNode(settings.tree, (node) => node.type === 'input' && node.props?.type === 'search')
+  input.props.onChange({ target: { value: 'deepseek' } })
+  await waitFor(settings, () => findTreeNode(settings.tree, (node) => (
+    node.type === 'option'
+    && node.props.value === targetValue
+    && node.props.disabled === true
+  )) !== null, 'filtered current selection placeholder')
+  assert.ok(optionValues().includes(targetValue))
+  assert.ok(optionValues().includes(JSON.stringify(['deepseek-official', 'deepseek-flash'])))
+})
+
+test('shows a saved estimator model that is no longer in the DSH catalog', async (t) => {
+  const modelFetch = createEstimatorFetch({ provider: 'retired', model: 'old-model' })
+  const settings = renderSettings(t, modelFetch.fetch)
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'unavailable estimator model selector',
+  )
+  const pair = JSON.stringify(['retired', 'old-model'])
+  const select = findTreeNode(settings.tree, (node) => node.type === 'select')
+  assert.equal(select.props.value, pair)
+  const option = findTreeNode(settings.tree, (node) => (
+    node.type === 'option' && node.props.value === pair
+  ))
+  assert.equal(option.props.disabled, true)
+  assert.equal(option.props.children, '当前配置（不可用）：retired · old-model')
+  const notes = findTreeNodes(settings.tree, (node) => node.type === 'p')
+    .map((node) => typeof node.props?.children === 'string' ? node.props.children : '')
+  assert.ok(notes.some((text) => text.includes('当前不在 DSH 的模型列表中')))
+  assert.equal(findTreeNode(settings.tree, (node) => node.type === 'button').props.disabled, true)
+})
+
+test('shows provider catalog failures with their reasons', async (t) => {
+  const providers = [
+    {
+      id: 'nccsec',
+      name: 'NCCSEC',
+      models: [{ id: 'cyber-model-1', name: 'cyber-model-1' }],
+    },
+    { id: 'broken', name: 'Broken', models: [], error: 'catalog offline' },
+    { id: 'slow', name: 'Slow', models: [], error: 'model list timed out after 5000ms' },
+  ]
+  const modelFetch = createEstimatorFetch({ provider: null, model: null }, { providers })
+  const settings = renderSettings(t, modelFetch.fetch)
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'provider-error model selector',
+  )
+  const notes = findTreeNodes(settings.tree, (node) => node.type === 'p')
+    .map((node) => typeof node.props?.children === 'string' ? node.props.children : '')
+  assert.ok(notes.includes('以下提供商暂时无法读取模型：Broken, Slow'))
+  assert.ok(notes.includes('Broken: catalog offline'))
+  assert.ok(notes.includes('Slow: model list timed out after 5000ms'))
+  const optionValues = findTreeNodes(settings.tree, (node) => node.type === 'option')
+    .map((node) => node.props.value)
+  assert.deepEqual(optionValues, ['', JSON.stringify(['nccsec', 'cyber-model-1'])])
+})
+
+test('uses the localized translator supplied by the settings shell', async (t) => {
+  const modelFetch = createEstimatorFetch({ provider: null, model: null })
+  const settings = renderSettings(t, modelFetch.fetch, { t: (key) => `T(${key})` })
+  await waitFor(
+    settings,
+    () => findTreeNode(settings.tree, (node) => node.type === 'select') !== null,
+    'translated estimator settings',
+  )
+  const title = findTreeNode(settings.tree, (node) => node.type === 'h2')
+  assert.equal(title.props.children, 'T(estimator.heading)')
 })
