@@ -44,6 +44,10 @@ function isOwnerPeer(peer) {
   }
 }
 
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
 function sendJson(res, status, payload) {
   if (res.writableEnded) return
   res.writeHead(status, {
@@ -73,6 +77,8 @@ function publicRecord(record) {
     outcome: record.outcome ?? null,
     historyRecorded: record.historyRecorded === true,
     estimatorError: record.estimatorError ?? null,
+    estimateProvider: record.estimateProvider ?? null,
+    estimateModel: record.estimateModel ?? null,
   }
 }
 
@@ -188,6 +194,8 @@ export function apply(ctx, config = {}) {
   const estimateTimeoutMs = Number.isFinite(config.estimateTimeoutMs) && config.estimateTimeoutMs > 0
     ? config.estimateTimeoutMs
     : ESTIMATE_TIMEOUT_MS
+  const configuredEstimateProvider = nonEmptyString(config.estimateProvider)
+  const configuredEstimateModel = nonEmptyString(config.estimateModel)
   const history = createHistoryStore(dataDir)
   const usageStore = createUsageStore(path.join(dataDir, USAGE_FILE))
   const turnTimings = createTurnTimingStore(dataDir)
@@ -354,13 +362,20 @@ export function apply(ctx, config = {}) {
       } catch {
         recentContext = ''
       }
-      const provider = payload.modelSelection?.provider ?? ''
-      const model = payload.modelSelection?.model ?? ''
+      const taskProvider = typeof payload.modelSelection?.provider === 'string' ? payload.modelSelection.provider : ''
+      const taskModel = typeof payload.modelSelection?.model === 'string' ? payload.modelSelection.model : ''
+      const provider = configuredEstimateProvider ?? taskProvider
+      const model = configuredEstimateModel ?? taskModel
+      record.estimateProvider = provider === '' ? null : provider
+      record.estimateModel = model === '' ? null : model
+      const estimatorModelSelection = provider !== '' && model !== ''
+        ? { provider, model }
+        : undefined
       const startedAt = Date.now()
       try {
         const estimate = await estimateTask({
           llm: ctx.llm,
-          modelSelection: payload.modelSelection,
+          modelSelection: estimatorModelSelection,
           sessionId,
           promptText,
           recentContext,

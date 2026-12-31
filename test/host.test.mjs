@@ -9,6 +9,7 @@ import { apply, inject } from '../index.js'
 import { SAMPLE_FILE } from '../lib/history.js'
 import { countPromptChars } from '../lib/time.js'
 import { trainCandidate } from '../lib/trainer.js'
+import { USAGE_FILE } from '../lib/usage.js'
 import { syntheticSamples } from './synthetic.mjs'
 
 const USAGE = {
@@ -44,6 +45,7 @@ function mountHostTest(t, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-time-expectation-host-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const sampleFile = path.join(dir, SAMPLE_FILE)
+  const usageFile = path.join(dir, USAGE_FILE)
   const sessionId = 'session-test'
   let events = []
   const session = { id: sessionId, snapshotEvents: () => events }
@@ -94,6 +96,7 @@ function mountHostTest(t, options = {}) {
     dataDir: options.dataDir === undefined ? dir : options.dataDir,
     autoTrain: false,
     estimateTimeoutMs: 2000,
+    ...(options.config ?? {}),
   })
 
   const before = () => events.length
@@ -117,6 +120,7 @@ function mountHostTest(t, options = {}) {
     calls,
     routes,
     sampleFile,
+    usageFile,
     state,
     turnTimings,
     contextText: () => contextDefinition.text({ session }),
@@ -130,7 +134,8 @@ function mountHostTest(t, options = {}) {
       for (const listener of listeners.get('session/event') ?? []) listener(session, event)
     },
     preStep: async (messages, turn = 1, signal = new AbortController().signal, step = 1) => {
-      const payload = { agent: { id: sessionId, session }, messages, turn, step, signal, modelSelection: { provider: 'demo', model: 'demo-chat' } }
+      const modelSelection = options.modelSelection ?? { provider: 'demo', model: 'demo-chat' }
+      const payload = { agent: { id: sessionId, session }, messages, turn, step, signal, modelSelection }
       const list = listeners.get('agent/pre-step') ?? []
       let next = async () => ({ kind: 'enter', messages })
       for (let index = list.length - 1; index >= 0; index -= 1) {
@@ -299,6 +304,8 @@ test('records actual time, keeps the cloud prompt cacheable, and reports token/c
   const second = humanEvent(2, '还是这个术语，换个说法解释')
   await host.preStep([second.data], 2)
   assert.equal(host.calls.length, 2)
+  assert.equal(host.calls[0].provider, 'demo')
+  assert.equal(host.calls[0].model, 'demo-chat')
   assert.equal(host.calls[0].system, host.calls[1].system)
   assert.doesNotMatch(host.calls[1].system, /"samples":|medianRatio|"history"/)
   assert.equal(host.calls[0].reasoningEffort, 'off')
@@ -308,12 +315,86 @@ test('records actual time, keeps the cloud prompt cacheable, and reports token/c
   assert.match(host.contextText(), /约需 15 秒/)
   const finalState = await host.state()
   assert.equal(finalState.current.status, 'estimated')
+  assert.equal(finalState.current.estimateProvider, 'demo')
+  assert.equal(finalState.current.estimateModel, 'demo-chat')
   assert.equal(finalState.usage.calls, 2)
   assert.equal(finalState.usage.successfulCalls, 2)
   assert.equal(finalState.usage.cacheReported, true)
   assert.equal(finalState.usage.cacheHitRate, 0.8)
   assert.equal(finalState.usage.medianPromptTokens, 1000)
   assert.equal(finalState.usage.medianOutputTokens, 40)
+})
+
+test('uses a separately configured estimator provider and model', async (t) => {
+  const host = mountHostTest(t, {
+    config: { estimateProvider: 'estimate-provider', estimateModel: 'estimate-model' },
+    modelSelection: { provider: 'task-provider', model: 'task-model' },
+  })
+  const decision = await host.preStep([humanEvent(1, '使用独立模型估算这个任务').data], 1)
+  assert.equal(decision.kind, 'enter')
+  assert.equal(host.calls.length, 1)
+  assert.equal(host.calls[0].provider, 'estimate-provider')
+  assert.equal(host.calls[0].model, 'estimate-model')
+  const state = await host.state()
+  assert.equal(state.current.estimateProvider, 'estimate-provider')
+  assert.equal(state.current.estimateModel, 'estimate-model')
+
+  const usage = fs.readFileSync(host.usageFile, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line))
+  assert.equal(usage.length, 1)
+  assert.equal(usage[0].provider, 'estimate-provider')
+  assert.equal(usage[0].model, 'estimate-model')
+})
+
+test('inherits unset estimator provider and model fields from the task selection', async (t) => {
+  const modelOnly = mountHostTest(t, {
+    config: { estimateModel: 'estimate-model' },
+    modelSelection: { provider: 'task-provider', model: 'task-model' },
+  })
+  await modelOnly.preStep([humanEvent(1, '只配置估算模型').data], 1)
+  assert.equal(modelOnly.calls[0].provider, 'task-provider')
+  assert.equal(modelOnly.calls[0].model, 'estimate-model')
+  let state = await modelOnly.state()
+  assert.equal(state.current.estimateProvider, 'task-provider')
+  assert.equal(state.current.estimateModel, 'estimate-model')
+
+  const providerOnly = mountHostTest(t, {
+    config: { estimateProvider: 'estimate-provider' },
+    modelSelection: { provider: 'task-provider', model: 'task-model' },
+  })
+  await providerOnly.preStep([humanEvent(1, '只配置估算提供商').data], 1)
+  assert.equal(providerOnly.calls[0].provider, 'estimate-provider')
+  assert.equal(providerOnly.calls[0].model, 'task-model')
+  state = await providerOnly.state()
+  assert.equal(state.current.estimateProvider, 'estimate-provider')
+  assert.equal(state.current.estimateModel, 'task-model')
+})
+
+test('falls back when the configured estimator model is unavailable', async (t) => {
+  const llm = {
+    stream() {
+      return (async function* () {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: { code: 'NO_ADAPTER', message: 'estimator provider is unavailable' },
+          },
+        }
+      })()
+    },
+  }
+  const host = mountHostTest(t, {
+    config: { estimateProvider: 'missing-provider', estimateModel: 'missing-model' },
+    modelSelection: { provider: 'task-provider', model: 'task-model' },
+    llm,
+  })
+  const decision = await host.preStep([humanEvent(1, '配置了不可用的估算模型').data], 1)
+  assert.equal(decision.kind, 'enter')
+  const state = await host.state()
+  assert.equal(state.current.fallback, true)
+  assert.equal(state.current.estimateProvider, 'missing-provider')
+  assert.equal(state.current.estimateModel, 'missing-model')
+  assert.match(state.current.estimatorError, /NO_ADAPTER/)
 })
 
 test('excludes blocking waits for user decisions from actual duration', async (t) => {

@@ -5,7 +5,7 @@
 ## 使用流程
 
 1. **输入时只数字数**：输入框工具栏显示当前草稿的 `N 字`，不显示时间，也没有手动时间控件。尚未完成的状态在开始输入下一条消息时会隐藏；上一轮已经完成时，下方的“用时…”结果会保留到下一次发送。
-2. **发送后先做基准估算**：插件在 `agent/pre-step` 捕获本轮新用户消息，在任务首步开始前用当前选中的模型做一次不带工具的辅助调用，得到基础秒数、复杂度和简短理由。云端提示词是固定的，不包含历史记录或当前时间。
+2. **发送后先做基准估算**：插件在 `agent/pre-step` 捕获本轮新用户消息，在任务首步开始前用云端模型做一次不带工具的辅助调用，得到基础秒数、复杂度和简短理由。默认使用当前任务模型，也可以通过配置中的 `estimateProvider` / `estimateModel` 改用其他模型或提供商。云端提示词是固定的，不包含历史记录或当前时间。
 3. **本地校准**：根据任务结构、LLM 基准和之前已完成任务的用时，提取预测时特征。存在通过验证的本地模型时使用残差浅层网络；否则使用保守的历史中位数；没有足够历史时直接使用云端基准。
 4. **再执行主任务**：主模型收到运行时上下文，包含最终预估值、复杂度档位，以及“简单问题直接、简洁地解决，复杂任务充分完成并验证”的提醒；预估值不是硬性截止时间。
 5. **展示状态**：输入框下方先显示“正在评估任务复杂度…”，随后显示“预计还需 X 分”；X 由总预估值减去当前已用的活动时间（扣除等待与暂停）后按分钟取整。完成后直接替换为“用时 X 分 Y 秒”，不再同时显示预估和复杂度。完成结果不会被正在起草的下一条消息隐藏。悬停提示仍包含复杂度、估算依据、校准来源以及估算调用的 token / 缓存命中信息；回退估算会在悬停说明中提示。
@@ -26,6 +26,7 @@
 - 多类等待可能重叠，按从第一个开始到最后一个结束的并集扣除。
 - 每个新样本保存 `wallMs`（总耗时）、`waitingMs`（全部阻塞等待时间）和 `actualMs = wallMs - waitingMs`（实际执行时间）。预测、校准、状态条“用时”和完成行“任务用时”都使用 `actualMs`。
 - `GET api/time-expectation/state?sessionId=...` 的 `current.elapsedMs` 返回当前任务已用的活动时间（不含等待和暂停）；客户端用它计算“预计还需 X 分”。任务完成后 `elapsedMs` 等于 `actualMs`。
+- 同一 `state` 响应中的 `current.estimateProvider` 和 `current.estimateModel` 返回本次估算实际使用的提供商和模型；没有估算记录时为 `null`。
 - 旧样本文件没有 `waitingMs`/`wallMs` 字段，无法追溯拆分等待时间；查看旧历史时仍按原值。
 
 ### 完成行标注数据
@@ -58,7 +59,7 @@
   - `model.v1.json`：当前已接受模型
   - `model.prev.json`：上一个可用模型，用于回退
   - `training-log.v1.jsonl`：每次训练尝试的结果与验证指标
-  - `usage.v1.jsonl`：估算调用的 token / 缓存统计
+  - `usage.v1.jsonl`：估算调用实际使用的提供商、模型与 token / 缓存统计
   - `turn-timings.v1.jsonl`：供完成行标注使用的逐轮等待与实际用时
   - `history.json`：旧版数据源，仅在其他文件不存在时用于迁移
 
@@ -91,6 +92,9 @@
   config:
     dataDir: $DSH_HOME/time-expectation
     estimateTimeoutMs: 12000
+    # 估算模型：省略时跟随任务模型
+    # estimateProvider: deepseek-official
+    # estimateModel: deepseek-flash
     autoTrain: true
     trainDelayMs: 2000
     minNewSamples: 5
@@ -98,6 +102,7 @@
 
 - `dataDir`：样本、模型、训练日志和 usage 的目录。省略时使用 `$DSH_HOME/time-expectation`。配置值中的 `$DSH_HOME`（或 `${DSH_HOME}`）会展开为当前 DSH 主目录；未设置 `DSH_HOME` 时使用用户主目录下的 `.dsh`。
 - `estimateTimeoutMs`：云端估算超时，默认 12 秒；包含模型元数据查询和模型流读取。
+- `estimateProvider` / `estimateModel`：估算调用使用的提供商路由和模型 ID，均可选。省略的字段沿用当前任务模型的选择；只改模型时可只写 `estimateModel`，切换到其他提供商时通常需要同时设置两者。目标提供商必须在 DSH 中已注册并配置凭据，模型须可用；不可用时不会阻塞主任务，而是按现有逻辑回退到粗略估算。使用其他提供商时，任务正文和近期上下文会发送给该提供商的估算模型。
 - `autoTrain`：是否在样本变化后自动触发后台训练，默认 `true`。
 - `trainDelayMs` / `minNewSamples`：触发训练的延迟和新增样本门槛，默认 2000 毫秒 / 5 条。
 - 旧配置 `historyFile` 仍可作为回退：未提供 `dataDir` 时使用它的目录作为数据目录；其中同样支持 `$DSH_HOME` 占位。
@@ -119,6 +124,7 @@
 - 速度替换依赖 DSH 0.4 的 `data-composer-stat="activity"`、`data-session-stats-details` 和 `role="tooltip"` DOM 结构；DSH 若改动这些标记或把速度文本拆分到多个节点，需要同步调整客户端定位逻辑。替换后的文本会在 React 下次渲染时由观察器重新应用；插件停用后可能保留到下次渲染或页面刷新。
 - 手动暂停兼容依赖「暂停与汇报」插件提供的可选 `pauseReport` 服务（`isPausing`、`parseContinuation`）以及 `pause-report` 来源消息的 `Pause report request` / `Continue paused task` 标记。暂停插件不存在、版本不匹配或服务不可用时，被取消的回合仍按原行为显示为未正常完成，继续后的新指令会作为新任务估算。
 - 暂停记录与分段计时只保存在宿主进程内存中；同一进程内重载时间预期插件时会保留，DSH 完整重启后会丢失，当前暂停任务继续后只能重新估算或不再追踪。暂停后若恢复的是带多个自动轮次的 Goal，本插件只把暂停后的首个恢复轮次并入该任务样本，后续自动轮次不并入（与未暂停的 Goal 行为一致）。
+- 自定义的估算模型只影响估算辅助调用，不改变主任务使用的模型。本地校准网络仍共享同一份历史样本和模型；切换预估模型后，云端基准偏差可能需要新的完成样本逐步适应。
 - 插件的 HTTP 接口（`state`、`turn-timings`）依赖 DSH WebServer 的认证与 Connection 的 Host/Origin、远程登录策略，只额外限制为 owner Peer；不再单独要求 loopback。DSH 配置远程访问地址后，远程登录的 owner 浏览器也能读取。
 
 ## 实现
